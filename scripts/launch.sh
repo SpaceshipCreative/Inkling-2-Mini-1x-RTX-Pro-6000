@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Inkling-2-Mini on SGLang — adapted for 1x NVIDIA RTX PRO 6000 Blackwell (sm_120, 96 GiB GDDR7).
+# Adapted from knapcio/Inkling-2-Mini-1x-DGX-Spark (v2.9.4, commit 63fc11a):
+#   - DFlash2 block-diffusion drafter (incoai/Inkling-2-Mini-DFlash2, sha256-verified on start)
+#   - Lossless 12-bit packed global KV store (inkling_kv12s, static pools, prefill CUDA graphs ON)
+#   - SM 120-ported speed overlays (prefill, pfuse/hoist, prologue, attn+gate, pico12, wide, cert,
+#     scodes, vattn, dfbytes, dftail, pcopy, ptouch, rsfix)
+#   - Keeps stock SM 120 (RTX 5090-tuned) MoE tiles and full verify width (no GB10 tile/cap overrides)
+#   - Text-only (--enable-multimodal omitted so inkling_kv12s and bias_layout stay active)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+NAME="${NAME:-inkling2-mini-sglang}"
+IMAGE="${IMAGE:-lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de}"
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-thinkingmachines/Inkling-2-Mini}"
+
+MODEL_DIR="${MODEL_DIR:-$HOME/models/Inkling-2-Mini}"
+DFLASH2_DIR="${DFLASH2_DIR:-$HOME/models/Inkling-2-Mini-DFlash2}"
+OVERLAY_DIR="${OVERLAY_DIR:-$REPO_DIR/overlay}"
+CACHE_DIR="${CACHE_DIR:-$HOME/.cache/inkling2-mini}"
+
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-30000}"
+RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
+GPU_DEVICE="${GPU_DEVICE:-all}"
+
+# Memory & concurrency defaults:
+# - Default MAX_TOTAL_TOKENS=1048576 + MEM_FRACTION=0.86 fits comfortably (~65 GiB total) even on a
+#   shared 96 GiB RTX PRO 6000 alongside ~24 GiB of co-resident models, leaving ~7.7 GiB free.
+# - On a dedicated 96 GiB RTX PRO 6000, you can leave MAX_TOTAL_TOKENS="" (or raise to 1800000+)
+#   and set MEM_FRACTION=0.88 for ~1.8M+ lossless packed global KV tokens.
+MEM_FRACTION="${MEM_FRACTION:-0.86}"
+MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-1048576}"
+CONTEXT_LENGTH="${CONTEXT_LENGTH:-524288}"
+SWA_RATIO="${SWA_RATIO:-0.025}"
+MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-4}"
+MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-512}"
+MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-8192}"
+MAX_JOBS="${MAX_JOBS:-8}"
+
+DFLASH2_SHA256="14223ae2f3aa1d661da67cf0143ec33070d952a6e28a119e6cec64fcc0bebe50 sglang_inkling_dflash2.py
+d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa config.json
+217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee model.safetensors"
+
+[[ -d "$MODEL_DIR" ]] || { echo "MODEL_DIR not found: $MODEL_DIR (run scripts/download.sh first)" >&2; exit 1; }
+[[ -d "$DFLASH2_DIR" ]] || { echo "DFLASH2_DIR not found: $DFLASH2_DIR (run scripts/download.sh --dflash2 first)" >&2; exit 1; }
+[[ -f "$OVERLAY_DIR/sitecustomize.py" ]] || { echo "OVERLAY_DIR invalid: $OVERLAY_DIR" >&2; exit 1; }
+mkdir -p "$CACHE_DIR"
+
+EXTRA=()
+[[ -n "$MAX_TOTAL_TOKENS" ]] && EXTRA+=(--max-total-tokens "$MAX_TOTAL_TOKENS")
+[[ -n "$CONTEXT_LENGTH" ]] && EXTRA+=(--context-length "$CONTEXT_LENGTH")
+
+docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
+  --gpus "$GPU_DEVICE" \
+  --ipc=host \
+  --shm-size 32g \
+  -p "${HOST}:${PORT}:30000" \
+  -v "${MODEL_DIR}:/model:ro" \
+  -v "${DFLASH2_DIR}:/draft:ro" \
+  -v "${OVERLAY_DIR}:/opt/inkling-overlay:ro" \
+  -v "${CACHE_DIR}:/root/.cache" \
+  -e PYTHONPATH=/opt/inkling-overlay \
+  -e HF_HUB_OFFLINE=1 \
+  -e TRANSFORMERS_OFFLINE=1 \
+  -e MAX_JOBS="$MAX_JOBS" \
+  -e DFLASH2_SHA256="$DFLASH2_SHA256" \
+  -e SGLANG_OPT_INKLING2_VERIFY_REL_BIAS_KERNEL=1 \
+  -e SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1 \
+  -e SGLANG_RAGGED_VERIFY_MODE=static \
+  -e INKLING_KV12S=1 \
+  -e INKLING_KV12S_POOL=static \
+  -e INKLING_KV12S_OVERFLOW_HEADS=2048 \
+  -e INKLING_KV12S_FALLBACK_PAGES=64 \
+  -e INKLING_VATTN=1 \
+  -e INKLING_ATTN=prefill_swa,prefill_global \
+  -e INKLING_ATTN_GATE=all \
+  -e INKLING_PREFILL=qkvr_split,bias_layout,quant_once,partial_bf16 \
+  -e INKLING_PREFILL_QKVR_OUT=strided \
+  -e INKLING_PFUSE=all \
+  -e INKLING_PFUSE_HOIST=1 \
+  -e INKLING_PROLOGUE=1 \
+  -e INKLING_PICO12=dense,lmhead,stack1 \
+  -e INKLING_WIDE=dense,lmhead \
+  -e INKLING_WIDE_SCOPE=verify \
+  -e INKLING_CERT_HEAD=1 \
+  -e INKLING_CERT_WIDE=1 \
+  -e INKLING_SCODES=1 \
+  -e INKLING_DFLASH_BYTES=mx8,mx8w,hot8 \
+  -e INKLING_DRAFT_HOTVOCAB_FILE=/opt/inkling-overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json \
+  -e INKLING_DFLASH_PREFIX_TAIL=2048 \
+  -e INKLING_DFLASH_PREFIX_TAIL_MAX_INPUT=4096 \
+  -e INKLING_DFLASH_TAIL_SNAPSHOTS=8 \
+  -e INKLING_DFLASH_TAIL_DEFER=1 \
+  -e INKLING_DFLASH_PCOPY=12 \
+  -e INKLING_DFLASH_PCOPY_MIN_CTX=8192 \
+  -e INKLING_PROMPT_TOUCH=1 \
+  -e INKLING_RSFIX=1 \
+  --entrypoint bash \
+  "$IMAGE" \
+  -c '(cd /draft && printf "%s\n" "$DFLASH2_SHA256" | sed "s/ /  /" | sha256sum -c --quiet -) || { echo "DFlash2 drafter sha256 mismatch" >&2; exit 1; }
+      python3 -I /draft/sglang_inkling_dflash2.py && exec python3 "$@"' dflash2 \
+  -m sglang.launch_server \
+    --model-path /model \
+    --served-model-name "$SERVED_MODEL_NAME" \
+    --tp 1 \
+    --ep 1 \
+    --attention-backend fa4 \
+    --dtype bfloat16 \
+    --page-size 128 \
+    --speculative-algorithm DFLASH \
+    --speculative-draft-model-path /draft \
+    --speculative-num-draft-tokens 8 \
+    --speculative-draft-attention-backend fa4 \
+    --speculative-use-block-verification \
+    --max-running-requests "$MAX_RUNNING_REQUESTS" \
+    --cuda-graph-max-bs-decode "$MAX_RUNNING_REQUESTS" \
+    --grammar-backend xgrammar \
+    --reasoning-parser inkling \
+    --tool-call-parser inkling2 \
+    --mem-fraction-static "$MEM_FRACTION" \
+    --swa-full-tokens-ratio "$SWA_RATIO" \
+    --max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE" \
+    --max-prefill-tokens "$MAX_PREFILL_TOKENS" \
+    --enable-metrics \
+    "${EXTRA[@]}" \
+    --host 0.0.0.0 \
+    --port 30000 \
+    "$@"
+
+echo "Started $NAME on http://${HOST}:${PORT} (first boot builds SM 120 CUDA extensions into ${CACHE_DIR}; subsequent boots reuse cache)."

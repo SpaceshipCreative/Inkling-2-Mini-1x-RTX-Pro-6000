@@ -1,0 +1,122 @@
+--- a/overlay/inkling_pico12/build.py
++++ b/overlay/inkling_pico12/build.py
+@@ -43,7 +43,7 @@
+     return os.path.join(os.path.expanduser("~"), ".cache", "inkling-pico12")
+ 
+ 
+-def cuda_flags(std="c++20", arch="121a"):
++def cuda_flags(std="c++20", arch="120a"):
+     return [
+         f"-gencode=arch=compute_{arch},code=sm_{arch}",
+         "-O3",
+@@ -68,7 +68,7 @@
+ INFO = {}
+ 
+ 
+-def load(cache_dir=None, std="c++20", arch="121a", verbose=False):
++def load(cache_dir=None, std="c++20", arch="120a", verbose=False):
+     """Import the extension, building it first when <cache>/<tag> holds no build of these inputs."""
+     global _EXT
+     if _EXT is not None:
+@@ -108,7 +108,7 @@
+ _RANGE = None
+ 
+ 
+-def load_range(cache_dir=None, std="c++20", arch="121a", verbose=False):
++def load_range(cache_dir=None, std="c++20", arch="120a", verbose=False):
+     """Import the stack1 range extension, building it first when <cache>/range-<tag> holds no build of its inputs."""
+     global _RANGE
+     if _RANGE is not None:
+--- a/overlay/inkling_wide/build.py
++++ b/overlay/inkling_wide/build.py
+@@ -34,7 +34,7 @@
+     return os.path.join(os.path.expanduser("~"), ".cache", "inkling-wide")
+ 
+ 
+-def cuda_flags(arch="121a"):
++def cuda_flags(arch="120a"):
+     return [
+         f"-gencode=arch=compute_{arch},code=sm_{arch}",
+         "-O3",
+@@ -59,7 +59,7 @@
+ INFO = {}
+ 
+ 
+-def load(cache_dir=None, arch="121a", verbose=False):
++def load(cache_dir=None, arch="120a", verbose=False):
+     """Import the extension, building it first when <cache>/<tag> holds no build of these inputs."""
+     global _EXT
+     if _EXT is not None:
+--- a/overlay/inkling_cert/build.py
++++ b/overlay/inkling_cert/build.py
+@@ -37,7 +37,7 @@
+     return os.path.join(os.path.expanduser("~"), ".cache", "inkling-cert")
+ 
+ 
+-def cuda_flags(std="c++20", arch="121a"):
++def cuda_flags(std="c++20", arch="120a"):
+     return [f"-gencode=arch=compute_{arch},code=sm_{arch}", "-O3", f"-std={std}", "--expt-relaxed-constexpr",
+             "-lineinfo", *_UNDEF]
+ 
+@@ -56,7 +56,7 @@
+ INFO = {}
+ 
+ 
+-def load(cache_dir=None, std="c++20", arch="121a", verbose=False):
++def load(cache_dir=None, std="c++20", arch="120a", verbose=False):
+     global _EXT
+     if _EXT is not None:
+         return _EXT
+--- a/overlay/inkling_attn/build.py
++++ b/overlay/inkling_attn/build.py
+@@ -30,7 +30,7 @@
+     return os.environ.get("INKLING_ATTN_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "inkling-attn")
+ 
+ 
+-def cuda_flags(arch="121a"):
++def cuda_flags(arch="120a"):
+     return [
+         f"-gencode=arch=compute_{arch},code=sm_{arch}",
+         "-O3",
+@@ -54,7 +54,7 @@
+ INFO = {}
+ 
+ 
+-def load(cache_dir=None, arch="121a", verbose=False):
++def load(cache_dir=None, arch="120a", verbose=False):
+     """Import the extension, building it first when <cache>/<tag> holds no build of these inputs."""
+     global _EXT
+     if _EXT is not None:
+--- a/overlay/inkling_draftbytes/w8gemv.py
++++ b/overlay/inkling_draftbytes/w8gemv.py
+@@ -32,7 +32,7 @@
+ DEFAULT_CFG = 1242  # best or within 3 % of best on every draft shape at 1-16 rows (GB10, 2026-11-22)
+ 
+ 
+-def cuda_flags(arch: str = "121a"):
++def cuda_flags(arch: str = "120a"):
+     return [f"-gencode=arch=compute_{arch},code=sm_{arch}", "-O3", "-std=c++20", "-lineinfo",
+             "-U__CUDA_NO_HALF_OPERATORS__", "-U__CUDA_NO_HALF_CONVERSIONS__",
+             "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", "-U__CUDA_NO_HALF2_OPERATORS__"]
+--- a/overlay/inkling_attn/patch.py
++++ b/overlay/inkling_attn/patch.py
+@@ -132,7 +132,7 @@
+     if idx not in _SM12X:
+         # GB10 only: the extension is built for sm_121a, and capability 12.x is what makes the backend use the
+         # patched SM120 FA4 module
+-        _SM12X[idx] = tuple(torch.cuda.get_device_capability(idx)) == (12, 1)
++        _SM12X[idx] = tuple(torch.cuda.get_device_capability(idx)) in ((12, 0), (12, 1))
+     return _SM12X[idx]
+ 
+ 
+--- a/overlay/inkling_kv12s/patch.py
++++ b/overlay/inkling_kv12s/patch.py
+@@ -479,7 +479,7 @@
+                         LOG.info("inkling_kv12s: window band %s page-major (%d visits, %d B/token)",
+                                  spec.name, spec.layer_num, spec.entry_bytes())
+                 return view
+-            if torch.cuda.get_device_capability(ctx.device) != (12, 1):
++            if torch.cuda.get_device_capability(ctx.device) not in ((12, 0), (12, 1)):
+                 raise IncompatibleImage("inkling_kv12s requires GB10 (SM121)")
+             heads = spec.lane_heads()
+             stride = PAGE * spec.entry_bytes()
