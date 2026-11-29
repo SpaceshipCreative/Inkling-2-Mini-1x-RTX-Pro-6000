@@ -20,6 +20,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include "attn_kernel.cuh"
+#include "attn_mxfp8.cuh"
 
 namespace {
 
@@ -323,6 +324,112 @@ void fwd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <bool kMXQK, bool kGate>
+void launch_mx(const inkling_attn_mx::MxParams& p, dim3 blocks, cudaStream_t stream) {
+  constexpr int smem = inkling_attn_mx::tstage_bytes();
+  static bool configured[256] = {};
+  int dev = 0;
+  C10_CUDA_CHECK(cudaGetDevice(&dev));
+  if (!configured[dev]) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(inkling_attn_mx::prefill_fwd_mx<kMXQK, kGate>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    configured[dev] = true;
+  }
+  inkling_attn_mx::prefill_fwd_mx<kMXQK, kGate><<<blocks, 256, smem, stream>>>(p);
+}
+
+void fwd_mx(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v, const torch::Tensor& page_table,
+            const torch::Tensor& cu_q, const torch::Tensor& seq_k, const torch::Tensor& r, const torch::Tensor& proj,
+            const torch::Tensor& out, const torch::Tensor& lse, double scale, const torch::Tensor& projp_buf,
+            const torch::Tensor& v_fp8, const torch::Tensor& v_sf,
+            const c10::optional<torch::Tensor>& k_fp8, const c10::optional<torch::Tensor>& k_sf,
+            const c10::optional<torch::Tensor>& gate, const c10::optional<torch::Tensor>& sinks,
+            const c10::optional<torch::Tensor>& y, bool zero_tail) {
+  const int64_t T = q.size(0), H = q.size(1);
+  const int64_t num_pages = k.size(0), page_size = k.size(1), hkv = k.size(2);
+  const int64_t n_req = cu_q.numel() - 1;
+  const bool gated = gate.has_value();
+  const bool mx_qk = k_fp8.has_value() && k_sf.has_value();
+  if (T == 0 || (n_req == 0 && !gated)) return;
+  if (gated && n_req == 0) {
+    if (zero_tail) y->zero_();
+    return;
+  }
+
+  const c10::cuda::CUDAGuard guard(q.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+
+  const int n_proj = static_cast<int>(projp_buf.numel());
+  inkling_attn::pack_proj<<<(n_proj + 255) / 256, 256, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(proj.data_ptr()),
+      reinterpret_cast<__nv_bfloat16*>(projp_buf.data_ptr()),
+      static_cast<int>(proj.size(1)));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  const int max_v_blocks = static_cast<int>(std::min<int64_t>(num_pages * (page_size >> 5) * hkv, 3008));
+  inkling_attn_mx::quantize_active_v_mxfp8<<<max_v_blocks, 128, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(v.data_ptr()), v.stride(0), v.stride(1), v.stride(2),
+      page_table.data_ptr<int>(), page_table.stride(0), cu_q.data_ptr<int>(), seq_k.data_ptr<int>(),
+      static_cast<int>(n_req), static_cast<int>(page_table.size(1)), static_cast<int>(num_pages),
+      static_cast<int>(page_size), static_cast<int>(hkv), v_fp8.data_ptr<uint8_t>(), v_sf.data_ptr<uint8_t>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+  if (mx_qk) {
+    const int max_k_blocks = static_cast<int>(std::min<int64_t>(num_pages * page_size * hkv, 3008));
+    inkling_attn_mx::quantize_active_k_mxfp8<<<max_k_blocks, 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(k.data_ptr()), k.stride(0), k.stride(1), k.stride(2),
+        page_table.data_ptr<int>(), page_table.stride(0), cu_q.data_ptr<int>(), seq_k.data_ptr<int>(),
+        static_cast<int>(n_req), static_cast<int>(page_table.size(1)), static_cast<int>(num_pages),
+        static_cast<int>(page_size), static_cast<int>(hkv), k_fp8->data_ptr<uint8_t>(), k_sf->data_ptr<uint8_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+
+  inkling_attn_mx::MxParams p{};
+  p.q = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr());
+  p.q_st = q.stride(0); p.q_sh = q.stride(1);
+  p.k_bf16 = reinterpret_cast<const __nv_bfloat16*>(k.data_ptr());
+  p.k_sp = k.stride(0); p.k_ss = k.stride(1); p.k_sh = k.stride(2);
+  p.k_fp8 = mx_qk ? k_fp8->data_ptr<uint8_t>() : nullptr;
+  p.k_sf = mx_qk ? k_sf->data_ptr<uint8_t>() : nullptr;
+  p.v_fp8 = v_fp8.data_ptr<uint8_t>();
+  p.v_sf = v_sf.data_ptr<uint8_t>();
+  p.page_table = page_table.data_ptr<int>(); p.pt_s = page_table.stride(0);
+  p.cu_q = cu_q.data_ptr<int>(); p.seq_k = seq_k.data_ptr<int>();
+  p.n_req = static_cast<int>(n_req);
+  p.r = reinterpret_cast<const __nv_bfloat16*>(r.data_ptr());
+  p.r_st = r.stride(0); p.r_sh = r.stride(1);
+  p.projp = reinterpret_cast<const __nv_bfloat16*>(projp_buf.data_ptr());
+  p.rel_extent = static_cast<int>(proj.size(1));
+  p.out = out.data_ptr<float>(); p.o_st = out.stride(0); p.o_sh = out.stride(1);
+  p.lse = lse.data_ptr<float>(); p.lse_sh = lse.stride(0);
+  p.heads = static_cast<int>(H); p.hkv = static_cast<int>(hkv); p.group = static_cast<int>(H / hkv);
+  p.page_size = static_cast<int>(page_size); p.total_q = static_cast<int>(T);
+  p.pt_cols = static_cast<int>(page_table.size(1)); p.num_pages = static_cast<int>(num_pages);
+  p.scale = static_cast<float>(scale);
+
+  if (gated) {
+    p.gate = reinterpret_cast<const __nv_bfloat16*>(gate->data_ptr()); p.g_st = gate->stride(0);
+    p.sink = reinterpret_cast<const __nv_bfloat16*>(sinks->data_ptr()); p.s_st = sinks->stride(0);
+    p.y = reinterpret_cast<__nv_bfloat16*>(y->data_ptr()); p.y_st = y->stride(0);
+    if (zero_tail) {
+      const int zb = static_cast<int>(std::min<int64_t>(T, 1024));
+      zero_tail_rows<<<zb, 128, 0, stream>>>(p.y, p.y_st, static_cast<int>(H * inkling_attn::kD), p.cu_q,
+                                              static_cast<int>(n_req), static_cast<int>(T));
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+  }
+
+  const dim3 blocks(static_cast<unsigned>(((T + 127) / 128 + n_req) * H));
+  if (mx_qk) {
+    if (gated) launch_mx<true, true>(p, blocks, stream);
+    else launch_mx<true, false>(p, blocks, stream);
+  } else {
+    if (gated) launch_mx<false, true>(p, blocks, stream);
+    else launch_mx<false, false>(p, blocks, stream);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -331,6 +438,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("r"), py::arg("proj"), py::arg("out"), py::arg("lse"), py::arg("scale"), py::arg("window_left"),
         py::arg("projp_buf") = py::none(), py::arg("warps") = 4,
         py::arg("packed_kv") = py::none(), py::arg("w8_from_keys") = 0,
+        py::arg("gate") = py::none(), py::arg("sinks") = py::none(), py::arg("y") = py::none(),
+        py::arg("zero_tail") = true);
+  m.def("fwd_mx", &fwd_mx, "SM120 native MXFP8 global prefill attention (2a: MXFP8-PV, 2b: MXFP8-QK+PV)",
+        py::arg("q"), py::arg("k"), py::arg("v"), py::arg("page_table"), py::arg("cu_q"), py::arg("seq_k"),
+        py::arg("r"), py::arg("proj"), py::arg("out"), py::arg("lse"), py::arg("scale"), py::arg("projp_buf"),
+        py::arg("v_fp8"), py::arg("v_sf"), py::arg("k_fp8") = py::none(), py::arg("k_sf") = py::none(),
         py::arg("gate") = py::none(), py::arg("sinks") = py::none(), py::arg("y") = py::none(),
         py::arg("zero_tail") = true);
 }

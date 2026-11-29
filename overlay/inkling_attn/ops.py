@@ -15,6 +15,31 @@ PACKED_PROJ = True  # repack proj per call (one tiny launch) so each lane loads 
 # keys in isolation (~150K in serving) and falls to ~47 TF/s at 512K-1M; BM 128 holds ~69 TF/s at every prefix and
 # is ~3-5 % slower below 256K. Bit-identical rows either way. 0 = off.
 W8_FROM = int(os.environ.get("INKLING_ATTN_W8_FROM", "131072"))
+# SM120 native MXFP8 prefill attention for global causal layers (wl < 0, T >= MXFP8_MIN_Q):
+#   INKLING_ATTN_MXFP8_PV=1 : 2a — exact BF16 QK^T + exact rel_bias + exact lse/sink + SM120 MXFP8 PV (+15-16%, cos=0.99959)
+#   INKLING_ATTN_MXFP8_QK=1 : 2b test candidate — SM120 MXFP8 QK^T + exact rel_bias + SM120 MXFP8 PV (+43-45%)
+MXFP8_QK = os.environ.get("INKLING_ATTN_MXFP8_QK", "").strip().lower() in ("1", "on", "true", "yes")
+MXFP8_PV = MXFP8_QK or os.environ.get("INKLING_ATTN_MXFP8_PV", "").strip().lower() in ("1", "on", "true", "yes")
+MXFP8_MIN_Q = int(os.environ.get("INKLING_ATTN_MXFP8_MIN_Q", "1024"))
+_MX_BUF = {}
+
+
+def _mx_scratch(device, num_pages, page_size, hkv, need_k):
+    import torch
+
+    key = (device.index, page_size, hkv)
+    entry = _MX_BUF.get(key)
+    if entry is not None and entry["pages"] >= num_pages and (not need_k or entry["k_fp8"] is not None):
+        return entry["v_fp8"], entry["v_sf"], entry["k_fp8"], entry["k_sf"]
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    pages = max(num_pages, entry["pages"] if entry is not None else 0)
+    v_fp8 = torch.empty((pages, page_size // 32, hkv, HEAD_DIM, 32), dtype=torch.uint8, device=device)
+    v_sf = torch.empty((pages, page_size // 32, hkv, HEAD_DIM), dtype=torch.uint8, device=device)
+    k_fp8 = torch.empty((pages, page_size, hkv, HEAD_DIM), dtype=torch.uint8, device=device) if need_k else None
+    k_sf = torch.empty((pages, page_size // 64, hkv, 64, 4), dtype=torch.uint8, device=device) if need_k else None
+    _MX_BUF[key] = {"pages": pages, "v_fp8": v_fp8, "v_sf": v_sf, "k_fp8": k_fp8, "k_sf": k_sf}
+    return v_fp8, v_sf, k_fp8, k_sf
 
 
 def prefill_attention(q, k_cache, v_cache, page_table, cu_seqlens_q, seqused_k, r, proj, softmax_scale,
@@ -45,6 +70,24 @@ def prefill_attention(q, k_cache, v_cache, page_table, cu_seqlens_q, seqused_k, 
         r = r.contiguous()
     packed = PACKED_PROJ if packed is None else packed
     projp = torch.empty(((proj.shape[1] + 1) * D_REL,), dtype=torch.bfloat16, device=q.device) if packed else None
+    if (
+        MXFP8_PV
+        and wl < 0
+        and t >= MXFP8_MIN_Q
+        and packed
+        and k_cache.size(1) % 64 == 0
+        and hasattr(ext, "fwd_mx")
+    ):
+        scratch = _mx_scratch(
+            q.device, int(k_cache.size(0)), int(k_cache.size(1)), int(k_cache.size(2)), MXFP8_QK
+        )
+        if scratch is not None:
+            v_fp8, v_sf, k_fp8, k_sf = scratch
+            ext.fwd_mx(
+                q, k_cache, v_cache, page_table, cu_seqlens_q, seqused_k, r, proj, out, lse, float(softmax_scale),
+                projp, v_fp8, v_sf, k_fp8=k_fp8, k_sf=k_sf, gate=gate, sinks=sinks, y=y, zero_tail=bool(zero_tail),
+            )
+            return (out, lse) if y is None else (y, lse)
     ext.fwd(q, k_cache, v_cache, page_table, cu_seqlens_q, seqused_k, r, proj, out, lse, float(softmax_scale), wl,
             projp, WARPS if warps is None else int(warps),
             w8_from_keys=W8_FROM if w8_from is None else int(w8_from), gate=gate, sinks=sinks, y=y,

@@ -83,8 +83,12 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_ATTN=prefill_swa,prefill_global \
   -e INKLING_ATTN_GATE=all \
   -e INKLING_ATTN_W8_FROM=1 \
+  -e INKLING_ATTN_MXFP8_PV="${INKLING_ATTN_MXFP8_PV:-1}" \
+  -e INKLING_ATTN_MXFP8_QK="${INKLING_ATTN_MXFP8_QK:-0}" \
   -e INKLING_PREFILL=qkvr_split,bias_layout,quant_once,partial_bf16 \
   -e INKLING_PREFILL_QKVR_OUT=strided \
+  -e INKLING_MX8DENSE="${INKLING_MX8DENSE:-all}" \
+  -e INKLING_MOEFUSE="${INKLING_MOEFUSE:-all}" \
   -e INKLING_PFUSE=all \
   -e INKLING_PFUSE_HOIST=1 \
   -e INKLING_PFUSE_STAGES1=2 \

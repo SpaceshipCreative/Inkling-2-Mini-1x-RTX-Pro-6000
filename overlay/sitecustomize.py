@@ -45,6 +45,12 @@ try:
     if _on("INKLING_WIDE"):  # after pico12 (reads its packs) and prefill: outermost _project_sources for 17..256 rows
         import inkling_wide
         inkling_wide.install()
+    if _on("INKLING_MX8DENSE"):  # after wide/prefill: b12x SM120 MXFP8 for large-M qkvr & o_proj prefill
+        import inkling_mx8dense
+        inkling_mx8dense.install()
+    if _on("INKLING_MOEFUSE"):  # SM120 fast_swiglu_quant_1152 + fused w2_combine_bf16_sm120 (before noexp/padx)
+        import inkling_moefuse
+        inkling_moefuse.install()
     if _on("INKLING_CERT_HEAD"):  # after pico12 and wide: outermost lm-head wrapper (<= 16 rows), reads pico's coded head
         import inkling_cert
         inkling_cert.install()
