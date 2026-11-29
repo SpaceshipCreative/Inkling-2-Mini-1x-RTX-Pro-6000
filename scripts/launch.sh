@@ -37,7 +37,11 @@ CONTEXT_LENGTH="${CONTEXT_LENGTH:-524288}"
 SWA_RATIO="${SWA_RATIO:-0.025}"
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-4}"
 MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-512}"
-MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-8192}"
+# 7936 = 62 * 128 aligns all four major prefill subsystems (global attention 1488 CTAs = 7.91 waves,
+# pfuse loop_mix 744 CTAs = 3.96 waves, QKVR, and NVFP4 MoE) to RTX PRO 6000's 188 SMs instead of
+# spilling into a tiny 9th/5th straggler wave at 8192.
+MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-7936}"
+PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-4 8 12 16 20 24 28 32 48 64 80 96 112 128 144 160 176 192 208 224 240 256 288 320 352 384 416 448 480 512 576 640 704 768 832 896 960 1024 1280 1536 1792 2048 2304 2560 2816 3072 3328 3584 3968 4608 5120 5632 6144 6656 7168 7680 7936}"
 MAX_JOBS="${MAX_JOBS:-8}"
 
 DFLASH2_SHA256="14223ae2f3aa1d661da67cf0143ec33070d952a6e28a119e6cec64fcc0bebe50 sglang_inkling_dflash2.py
@@ -74,20 +78,28 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_KV12S_POOL=static \
   -e INKLING_KV12S_OVERFLOW_HEADS=2048 \
   -e INKLING_KV12S_FALLBACK_PAGES=64 \
+  -e INKLING_KV12S_PREFILL_SCRATCH_MIN_TOKENS=128 \
   -e INKLING_VATTN=1 \
   -e INKLING_ATTN=prefill_swa,prefill_global \
   -e INKLING_ATTN_GATE=all \
+  -e INKLING_ATTN_W8_FROM=1 \
   -e INKLING_PREFILL=qkvr_split,bias_layout,quant_once,partial_bf16 \
   -e INKLING_PREFILL_QKVR_OUT=strided \
   -e INKLING_PFUSE=all \
   -e INKLING_PFUSE_HOIST=1 \
+  -e INKLING_PFUSE_STAGES1=2 \
+  -e INKLING_PFUSE_MLP_BM1=16 \
   -e INKLING_PROLOGUE=1 \
   -e INKLING_PICO12=dense,lmhead,stack1 \
   -e INKLING_WIDE=dense,lmhead \
   -e INKLING_WIDE_SCOPE=verify \
   -e INKLING_CERT_HEAD=1 \
   -e INKLING_CERT_WIDE=1 \
+  -e INKLING_MOE2=tiles \
+  -e INKLING_MOE2_NVFP4="16-128@2304:swap_ab=1,tile_n=32,tile_k=256;769-1280@2304:swap_ab=1,tile_n=64,tile_k=256;1281-3072@2304:swap_ab=0,tile_n=128,tile_k=256;769-1792@1152:swap_ab=1,tile_n=64,tile_k=128;1793-3072@1152:swap_ab=1,tile_n=128,tile_k=128" \
+  -e INKLING_MOE2_MXFP8=none \
   -e INKLING_SCODES=1 \
+  -e INKLING_SCODES_MAX_TOKENS=768 \
   -e INKLING_DFLASH_BYTES=mx8,mx8w,hot8 \
   -e INKLING_DRAFT_HOTVOCAB_FILE=/opt/inkling-overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json \
   -e INKLING_DFLASH_PREFIX_TAIL=2048 \
@@ -123,7 +135,9 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
     --mem-fraction-static "$MEM_FRACTION" \
     --swa-full-tokens-ratio "$SWA_RATIO" \
     --max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE" \
+    --chunked-prefill-size "$MAX_PREFILL_TOKENS" \
     --max-prefill-tokens "$MAX_PREFILL_TOKENS" \
+    --cuda-graph-bs-prefill $PREFILL_GRAPH_BS \
     --enable-metrics \
     "${EXTRA[@]}" \
     --host 0.0.0.0 \

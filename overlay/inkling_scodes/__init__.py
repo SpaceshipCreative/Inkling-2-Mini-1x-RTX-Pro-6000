@@ -34,6 +34,7 @@ import sys
 STATE = {"installed": False, "encoded": [], "checked": {}, "calls": 0, "stock_calls": 0}
 SWAP_OVERRIDE_MAX_TOKENS = 3072
 SWAP_OVERRIDE_TILE = (32, 256)
+MAX_TOKENS = int(os.environ.get("INKLING_SCODES_MAX_TOKENS", "0") or 0)
 CHECKS_PER_CONFIG = 3  # eager self-checks per (n, k, tile) before the config counts as checked
 MARK = "_inkling_scodes_wrapped"
 ATTR = "_inkling_scodes"
@@ -196,7 +197,7 @@ def _wrap_gemm(module):
         import torch
 
         coded = getattr(weight_scales, ATTR, None)
-        if coded is None or not values.shape[0]:
+        if coded is None or not values.shape[0] or (MAX_TOKENS > 0 and tokens > MAX_TOKENS):
             STATE["stock_calls"] += 1
             return stock(values, scales, weight, weight_scales, offsets, tokens)
         codes, bases, stride, n, k = coded
@@ -254,5 +255,6 @@ def install(root=None):
 
     _hook.when_imported(MOE_MODULE, _wrap_moe)
     _hook.when_imported(GEMM_MODULE, _wrap_gemm)
+    cap = f", max_tokens={MAX_TOKENS}" if MAX_TOKENS > 0 else ""
     _log("enabled: NVFP4 expert scale codes (5-bit, row base), self-check "
-         + ("on" if _on(os.environ.get("INKLING_SCODES_CHECK", "1")) else "OFF"))
+         + ("on" if _on(os.environ.get("INKLING_SCODES_CHECK", "1")) else "OFF") + cap)

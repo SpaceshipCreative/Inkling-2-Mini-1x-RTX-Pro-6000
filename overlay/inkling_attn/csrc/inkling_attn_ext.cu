@@ -59,12 +59,22 @@ void launch(const Params& p, dim3 blocks, int64_t warps, cudaStream_t stream) {
   else launch_w<kLocal, kPacked, 4, kPackedKV, kGate>(p, blocks, stream);
 }
 
-// global layers: one launch, or the 8-warp (long prefixes) + 4-warp (the rest) pair
+// global layers: one launch, or the 8-warp (long prefixes) + 4-warp (the rest) pair.
+// w8_from_keys == 1 (SM120 / 188-SM mode): static single-launch dispatch on query rows
+// (8 warps for total_q >= 1536, 4 warps below so <=1024-token chunks avoid 1-wave stragglers).
 template <bool kPacked, bool kPackedKV, bool kGate = false>
 void launch_global(const Params& p, dim3 blocks, int64_t warps, int64_t w8_from_keys, int64_t grid8,
                    cudaStream_t stream) {
   if (warps != 4 || w8_from_keys <= 0) {
     launch<false, kPacked, kPackedKV, kGate>(p, blocks, warps, stream);
+    return;
+  }
+  if (w8_from_keys == 1) {
+    if (p.total_q >= 1536) {
+      launch<false, kPacked, kPackedKV, kGate>(p, dim3(static_cast<unsigned>(grid8)), 8, stream);
+    } else {
+      launch<false, kPacked, kPackedKV, kGate>(p, blocks, 4, stream);
+    }
     return;
   }
   Params p8 = p;  // long-prefix requests first on 8 warps (half the K/V traffic per FLOP)

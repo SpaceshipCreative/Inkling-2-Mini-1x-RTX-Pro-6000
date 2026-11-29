@@ -142,6 +142,8 @@ def loop_mix_hoisted(prep, layer, side, sources, addend, queries, normalize_valu
     wn = gain if norm_weights is None else torch.stack([w.reshape(D) for w in norm_weights])
     sfx = "" if norm_weights is not None else "f"
     bm1, bn1, warps1, stages1 = (mix.MIX[n + sfx] for n in ("bm1", "bn1", "warps1", "stages1"))
+    if norm_weights is not None and nm == 1:
+        bm1 = mix.MIX.get("mlp_bm1", bm1)
     kt._mix1_hoist_kernel[(nm, triton.cdiv(tokens, bm1))](
         tuple(sources), add, tuple(bank), sp, si, bp, bi, partials, p34, gain, forget, wn, y, tokens,
         float(eps_norm), nm, QP, NSP, NBP, addend is not None, shared, norm_weights is not None, gv, rank,

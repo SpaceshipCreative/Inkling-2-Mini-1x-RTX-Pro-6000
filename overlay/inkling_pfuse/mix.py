@@ -10,6 +10,7 @@ sglang.kernels.ops.elementwise.inkling2_loop.message_controllers does, on the sa
 Shapes are static per call, nothing syncs with the host, all buffers come from the torch allocator: CUDA-graph safe.
 """
 
+import os
 import torch
 import triton
 
@@ -20,12 +21,13 @@ NSP = 8  # state sources padded (the model has at most 6)
 NBP = 2  # loop message bank sources (blocks after the prelude + partial)
 EPS_ATTN_RES = 1e-6  # sglang attn_res() hard-codes 1e-6
 EPS_CTRL = 1e-6  # message_controllers default
+_STAGES1 = int(os.environ.get("INKLING_PFUSE_STAGES1", "2") or 2)
+_MLP_BM1 = int(os.environ.get("INKLING_PFUSE_MLP_BM1", "32") or 32)
 MIX = {"bm": 32, "bn": 64, "warps": 4, "stages": 1, "split_down": True,
-       # _loop_mix1_kernel launch, NORM (two passes) and FP32-out modes. GPU-checked config (check4); the 8192-row
-       # sweep (tools/sweep_mix.py) found NORM 16/64/4 warps/2 stages 0.55 ms faster and FP32 32/128/8/2 0.07 ms
-       # faster (FP32 output bit-equal across configs; NORM differs only in the row sum-of-squares order)
-       "per_ctrl": True, "bm1": 32, "bn1": 64, "warps1": 8, "stages1": 2,
-       "bm1f": 32, "bn1f": 64, "warps1f": 8, "stages1f": 2}
+       # _loop_mix1_kernel launch, NORM (two passes) and FP32-out modes. GPU-checked config (check4); on SM120
+       # (188 SMs) stages1=3 and mlp_bm1=16 eliminate the 1-ctrl wave quantization cliff and hide GDDR7 latency.
+       "per_ctrl": True, "bm1": 32, "mlp_bm1": _MLP_BM1, "bn1": 64, "warps1": 8, "stages1": _STAGES1,
+       "bm1f": 32, "bn1f": 64, "warps1f": 8, "stages1f": _STAGES1}
 
 _K = {}
 
@@ -171,6 +173,8 @@ def loop_mix(sources, addend, queries, normalize_values, bank, bank_queries, dow
         wn = gain if norm_weights is None else torch.stack([w.reshape(D) for w in norm_weights])
         sfx = "" if norm_weights is not None else "f"
         bm1, bn1, warps1, stages1 = (MIX[n + sfx] for n in ("bm1", "bn1", "warps1", "stages1"))
+        if norm_weights is not None and nm == 1:
+            bm1 = MIX.get("mlp_bm1", bm1)
         k["mix1"][(nm, triton.cdiv(tokens, bm1))](
             tuple(sources), add, tuple(bank), sp, si, bp, bi, partials, gain, forget, wn, y,
             tokens, float(eps_norm),
