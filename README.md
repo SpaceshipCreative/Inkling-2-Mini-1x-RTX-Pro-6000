@@ -2,7 +2,7 @@
 
 An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) adapted and kernel-tuned for a single **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 188 SMs, 128 MiB L2, 96 GiB GDDR7 ECC, x86_64) — combining the **DFlash2** block-diffusion drafter, **lossless 12-bit packed global KV** (`inkling_kv12s`), **188-SM wave-aligned prefill CUDA graphs**, and SM 120-native MXFP8/NVFP4 runtime overlays.
 
-> **Upstream attribution:** Adapted from [`knapcio/Inkling-2-Mini-1x-DGX-Spark`](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark) (v2.9.4, commit `63fc11a3e52bd40433b14c8c58fda829777cbe11`, MIT License, Copyright (c) 2026 Zbigniew Majewski). Uses the [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) drafter (Apache-2.0) and `pico`'s BF16x weight coding (MIT, Andy Shu).
+> **Upstream attribution:** Adapted from [`knapcio/Inkling-2-Mini-1x-DGX-Spark`](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark) (v2.9.8, commit `426bc928`, MIT License, Copyright (c) 2026 Zbigniew Majewski). Uses the [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) drafter (Apache-2.0) and `pico`'s BF16x weight coding (MIT, Andy Shu).
 
 ---
 
@@ -27,10 +27,11 @@ The upstream recipe targets DGX Spark (GB10, `sm_121`, ARM64, 128 GiB unified LP
    - `INKLING_VERIFY_CAP` / `DFCAP` is left off (its stopping price was fitted to GB10's ~240 GB/s floor).
    - `LOAD_NOMMAP=1` and `memguard.sh` are omitted on discrete VRAM.
 
-5. **Text-only mode + right-sized SWA + prefill CUDA graphs ON**
-   - `--enable-multimodal` is omitted (required by `inkling_kv12s` and `inkling_prefill` `bias_layout`).
+5. **Opt-in multimodal on `kv12s` + right-sized SWA + prefill CUDA graphs ON**
+   - `MM=0` (default) runs text-only; `MM=1` enables SGLang `--enable-multimodal --mm-io-worker-num 1` directly on top of `inkling_kv12s` (no BF16 gather) with `inkling_mm` per-request and in-flight vision-token bounds (`16384`).
    - `--swa-full-tokens-ratio 0.025` reclaims ~4 GiB of over-allocated SWA KV while keeping 26,112 SWA tokens.
    - Prefill CUDA graphs stay **ON** (57 wave-aligned buckets up to `7936`, 6.86 GiB).
+   - `KV12S_SETTLE=shared` (v2.9.5) builds packed-KV verify settle page candidates once across all 8 global visits (77 fewer CUDA launches per decode step, bit-identical).
 
 ---
 
@@ -45,11 +46,11 @@ Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_
 | **Draft KV Pool** | 2.40 GiB (scales w/ pool) | **0.22 GiB** (fixed ring) | **-2.18 GiB** |
 | **Prefill CUDA Graphs** | ON (7.58 GiB @ 16K) | **ON (6.86 GiB @ 7936)** | **-0.72 GiB** |
 | **Total Inkling VRAM** | 57,488 MiB | **66,896 MiB** (18.4 GiB GPU free) | +9.4 GiB for 2× KV |
-| **c1 Code Decode (`T=0`, 256 tok)** | 203.5 tok/s (TTFT 49 ms) | **328.1 tok/s** median / **392.0** peak (TTFT 44 ms) | **+61%** |
-| **c1 Sampled Reasoning (`T=0.8`, 256 tok)** | 265.5 tok/s (TTFT 49 ms) | **265.1–286.1 tok/s** (TTFT 44 ms) | **+0% to +8%** |
-| **c1 ~10K Cold Prefill** | 14,478 tok/s (TTFT 0.699 s) | **21,247 tok/s** median / **21,411** peak (TTFT **0.476 s**) | **+47%** |
-| **c1 Decode After 10K Prefill** | 309.9 tok/s | **395.8 tok/s** median / **463.2** peak | **+28%** |
-| **c4 Concurrent (`T=0`, 256 tok × 4)** | 478.8 agg tok/s | **702.6 agg tok/s** | **+47%** |
+| **c1 Code Decode (`T=0`, 256 tok)** | 203.5 tok/s (TTFT 49 ms) | **330.8 tok/s** median / **395.4** peak (TTFT 44 ms) | **+63%** |
+| **c1 Sampled Reasoning (`T=0.8`, 256 tok)** | 265.5 tok/s (TTFT 49 ms) | **268.5 tok/s** median / **335.2** peak (TTFT 43 ms) | **+1% to +26%** |
+| **c1 ~10K Cold Prefill** | 14,478 tok/s (TTFT 0.699 s) | **21,383 tok/s** median / **21,394** peak (TTFT **0.473 s**) | **+48%** |
+| **c1 Decode After 10K Prefill** | 309.9 tok/s | **352.9 tok/s** median / **372.9** peak | **+14% to +20%** |
+| **c4 Concurrent (`T=0`, 256 tok × 4)** | 478.8 agg tok/s | **706.7 agg tok/s** | **+48%** |
 
 ### Long-Context Cold Prefill (280 W Cap, Unique-Prose Prompts)
 
@@ -58,8 +59,8 @@ Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_
 | **14,664 tok** | 0.668 s | **21,956 tok/s** | 336.0 tok/s | PASS |
 | **29,264 tok** | 1.389 s | **21,074 tok/s** | 316.8 tok/s | — |
 | **58,464 tok** | 3.120 s | **18,736 tok/s** | 291.6 tok/s | — |
-| **116,864 tok** | 7.615 s | **15,346 tok/s** | 249.6 tok/s | PASS (10% & 50%) |
-| **239,504 tok** | 22.338 s | **10,722 tok/s** | 153.7 tok/s | PASS (50%) |
+| **116,841 tok** | 7.782 s | **15,015 tok/s** | **282.2 tok/s** | PASS (10% & 50%) |
+| **239,481 tok** | 22.762 s | **10,521 tok/s** | **190.3 tok/s** | PASS (50%) |
 
 - `inkling_kv12s` is **bit-identical** to BF16 (`24,864 B/token` across 8 global visits; post-benchmark watermarks: stage 4/18, overflow 0/2048, fallback 0/64).
 - `inkling_phoist` passes its 144-call startup self-test; `inkling_scodes` runs with bitwise warm-up self-checks enabled.
@@ -110,6 +111,9 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 | `INKLING_ATTN_MXFP8_QK` | `0` | Experimental opt-in: also quantize `QK^T` to SM120 MXFP8 (+6–10% extra long-context prefill) |
 | `INKLING_MX8DENSE` | `all` | Native SM120 `b12x` MXFP8 for large-M `qkvr` and `o_proj` prefill projections |
 | `INKLING_MOEFUSE` | `all` | SM120 fast `nvfp4_routed_swiglu_quantize` + CUTLASS fused `w2 + combine` (`T >= 1024`) |
+| `KV12S_SETTLE` | `shared` | Packed-KV verify settle mode: `shared` (v2.9.5 default, exact), `1` (batched), or `0` |
+| `DFLASH_CTX8` | `0` | Opt-in (v2.9.7): `1` runs drafter context projections on `b12x` MXFP8; `0` keeps BF16 |
+| `MM` | `0` | Opt-in (v2.9.8): `1` enables multimodal image input on `kv12s` with `inkling_mm` bounds (`16384` tokens) |
 
 ---
 
@@ -117,7 +121,7 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 
 | Switch | Role |
 |---|---|
-| `INKLING_KV12S=1` (`static`, `SCRATCH_MIN_TOKENS=128`) | Lossless 12-bit packed global KV (+33% capacity, 1.33× faster long-context KV reads) |
+| `INKLING_KV12S=1` (`static`, `SETTLE=shared`, `SCRATCH_MIN_TOKENS=128`) | Lossless 12-bit packed global KV (+33% capacity, shared verify settle with 77 fewer launches/step) |
 | `INKLING_ATTN=prefill_swa,prefill_global` + `GATE=all` + `W8_FROM=1` + `MXFP8_PV=1` | Scale-folded `log2e` pipelined relative-bias attention + gated epilogue + SM120 MXFP8 `PV` |
 | `INKLING_MX8DENSE=all` | Pre-packed SM120 `b12x` MXFP8 dense GEMMs for large-M `qkvr` and `o_proj` prefill |
 | `INKLING_MOEFUSE=all` | SM120 `fast_swiglu_quant_1152` + CUTLASS 3.x zero-SMEM fused `w2` + `red.bf16x2` combine (`T >= 1024`) |
@@ -134,6 +138,7 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 | `INKLING_DFLASH_PCOPY=12` (`MIN_CTX=8192`) | Prompt-copy n-gram drafts for long-context quoting |
 | `INKLING_PROMPT_TOUCH=1` | Fixes SGLang #53149 SWA prompt-checkpoint LRU eviction in multi-turn agent loops |
 | `INKLING_RSFIX=1` | Fixes FP32 rounding edge cases in sampled block verification and selector walks |
+| `INKLING_MM_*` (`MM=1` opt-in) | Per-request and in-flight vision token caps (`16384`) for multimodal input on `kv12s` (v2.9.8) |
 
 ---
 

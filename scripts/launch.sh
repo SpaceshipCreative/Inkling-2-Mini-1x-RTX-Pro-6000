@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Inkling-2-Mini on SGLang — adapted for 1x NVIDIA RTX PRO 6000 Blackwell (sm_120, 96 GiB GDDR7).
-# Adapted from knapcio/Inkling-2-Mini-1x-DGX-Spark (v2.9.4, commit 63fc11a):
+# Adapted from knapcio/Inkling-2-Mini-1x-DGX-Spark (v2.9.8, commit 426bc92):
 #   - DFlash2 block-diffusion drafter (incoai/Inkling-2-Mini-DFlash2, sha256-verified on start)
-#   - Lossless 12-bit packed global KV store (inkling_kv12s, static pools, prefill CUDA graphs ON)
-#   - SM 120-ported speed overlays (prefill, pfuse/hoist, prologue, attn+gate, pico12, wide, cert,
-#     scodes, vattn, dfbytes, dftail, pcopy, ptouch, rsfix)
-#   - Keeps stock SM 120 (RTX 5090-tuned) MoE tiles and full verify width (no GB10 tile/cap overrides)
-#   - Text-only (--enable-multimodal omitted so inkling_kv12s and bias_layout stay active)
+#   - Lossless 12-bit packed global KV store (inkling_kv12s, static pools, shared verify settle, prefill CUDA graphs ON)
+#   - SM 120-ported + SM 120-tuned speed overlays (prefill, pfuse/hoist, prologue, attn+gate+MXFP8-PV,
+#     mx8dense, moefuse, moe2, pico12, wide, cert, scodes, vattn, dfbytes, dftail, pcopy, ptouch, rsfix, mm)
+#   - Opt-in multimodal image input (MM=1) supported on inkling_kv12s with inkling_mm bounds (default MM=0 text-only)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,6 +42,12 @@ MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-512}"
 MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-7936}"
 PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-4 8 12 16 20 24 28 32 48 64 80 96 112 128 144 160 176 192 208 224 240 256 288 320 352 384 416 448 480 512 576 640 704 768 832 896 960 1024 1280 1536 1792 2048 2304 2560 2816 3072 3328 3584 3968 4608 5120 5632 6144 6656 7168 7680 7936}"
 MAX_JOBS="${MAX_JOBS:-8}"
+# Upstream v2.9.5-v2.9.8 knobs:
+KV12S_SETTLE="${KV12S_SETTLE:-shared}"             # shared (v2.9.5 default, 77 fewer launches/step, exact), 1 (batched), or 0
+DFLASH_CTX8="${DFLASH_CTX8:-0}"                    # opt-in (v2.9.7): 1 = b12x MXFP8 drafter context projections, 0 = BF16
+MM="${MM:-0}"                                      # opt-in (v2.9.8): 1 = multimodal image input on kv12s, 0 = text-only
+MM_MAX_IMAGE_TOKENS="${MM_MAX_IMAGE_TOKENS:-16384}"
+MM_INFLIGHT_TOKENS="${MM_INFLIGHT_TOKENS:-16384}"
 
 DFLASH2_SHA256="14223ae2f3aa1d661da67cf0143ec33070d952a6e28a119e6cec64fcc0bebe50 sglang_inkling_dflash2.py
 d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa config.json
@@ -56,6 +61,11 @@ mkdir -p "$CACHE_DIR"
 EXTRA=()
 [[ -n "$MAX_TOTAL_TOKENS" ]] && EXTRA+=(--max-total-tokens "$MAX_TOTAL_TOKENS")
 [[ -n "$CONTEXT_LENGTH" ]] && EXTRA+=(--context-length "$CONTEXT_LENGTH")
+MM_ENV=()
+if [[ "$MM" == "1" ]]; then
+  MM_ENV=(-e INKLING_MM_MAX_IMAGE_TOKENS="$MM_MAX_IMAGE_TOKENS" -e INKLING_MM_INFLIGHT_TOKENS="$MM_INFLIGHT_TOKENS")
+  EXTRA+=(--enable-multimodal --mm-io-worker-num 1)
+fi
 
 docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   --gpus "$GPU_DEVICE" \
@@ -76,6 +86,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e SGLANG_RAGGED_VERIFY_MODE=static \
   -e INKLING_KV12S=1 \
   -e INKLING_KV12S_POOL=static \
+  -e INKLING_KV12S_DFLASH_SETTLE="$KV12S_SETTLE" \
   -e INKLING_KV12S_OVERFLOW_HEADS=2048 \
   -e INKLING_KV12S_FALLBACK_PAGES=64 \
   -e INKLING_KV12S_PREFILL_SCRATCH_MIN_TOKENS=128 \
@@ -105,6 +116,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_SCODES=1 \
   -e INKLING_SCODES_MAX_TOKENS=768 \
   -e INKLING_DFLASH_BYTES=mx8,mx8w,hot8 \
+  -e INKLING_DFLASH_CTX8="$DFLASH_CTX8" \
   -e INKLING_DRAFT_HOTVOCAB_FILE=/opt/inkling-overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json \
   -e INKLING_DFLASH_PREFIX_TAIL=2048 \
   -e INKLING_DFLASH_PREFIX_TAIL_MAX_INPUT=4096 \
@@ -114,6 +126,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_DFLASH_PCOPY_MIN_CTX=8192 \
   -e INKLING_PROMPT_TOUCH=1 \
   -e INKLING_RSFIX=1 \
+  "${MM_ENV[@]}" \
   --entrypoint bash \
   "$IMAGE" \
   -c '(cd /draft && printf "%s\n" "$DFLASH2_SHA256" | sed "s/ /  /" | sha256sum -c --quiet -) || { echo "DFlash2 drafter sha256 mismatch" >&2; exit 1; }
