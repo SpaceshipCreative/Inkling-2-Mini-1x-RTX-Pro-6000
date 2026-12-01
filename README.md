@@ -1,6 +1,6 @@
 # Inkling-2-Mini on 1x NVIDIA RTX PRO 6000 Blackwell (`sm_120`)
 
-An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) adapted for a single **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 96 GiB GDDR7 ECC, x86_64) — combining the **DFlash2** block-diffusion drafter, **lossless 12-bit packed global KV** (`inkling_kv12s`), **prefill CUDA graphs ON**, and the SM 120-ported runtime overlay stack.
+An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) adapted and kernel-tuned for a single **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 188 SMs, 128 MiB L2, 96 GiB GDDR7 ECC, x86_64) — combining the **DFlash2** block-diffusion drafter, **lossless 12-bit packed global KV** (`inkling_kv12s`), **188-SM wave-aligned prefill CUDA graphs**, and SM 120-native MXFP8/NVFP4 runtime overlays.
 
 > **Upstream attribution:** Adapted from [`knapcio/Inkling-2-Mini-1x-DGX-Spark`](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark) (v2.9.4, commit `63fc11a3e52bd40433b14c8c58fda829777cbe11`, MIT License, Copyright (c) 2026 Zbigniew Majewski). Uses the [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) drafter (Apache-2.0) and `pico`'s BF16x weight coding (MIT, Andy Shu).
 
@@ -8,48 +8,63 @@ An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://hugging
 
 ## Why This Adaptation Exists (RTX PRO 6000 `sm_120` vs DGX Spark GB10 `sm_121`)
 
-The upstream recipe targets DGX Spark (GB10, `sm_121`, ARM64, 128 GiB unified LPDDR5X at ~273 GB/s). Moving it cleanly to an **RTX PRO 6000 Blackwell** (`sm_120`, x86_64, 96 GiB discrete GDDR7 at ~1.8 TB/s) requires four deliberate changes:
+The upstream recipe targets DGX Spark (GB10, `sm_121`, ARM64, 128 GiB unified LPDDR5X at ~273 GB/s). Moving and tuning it for **RTX PRO 6000 Blackwell** (`sm_120`, 188 SMs, 128 MiB L2, x86_64, 96 GiB discrete GDDR7 at ~1.8 TB/s) involves five targeted changes:
 
 1. **Port hardcoded `sm_121a` / `(12, 1)` guards to `sm_120a` / `(12, 0)`**
-   Every CUDA kernel in `overlay/` uses standard SM80/SM90/SM120 instructions (`mma.sync m16n8k16`, `cp.async`, PDL, and FlashInfer's SM120 CUTLASS NVFP4 grouped GEMM) — there are no GB10-only instructions. Only nvcc's architecture-accelerated suffix (`sm_121a` vs `sm_120a`, which is not binary-compatible across minor compute capabilities) and two runtime capability checks blocked `sm_120`.
-   The exact 7-file diff is recorded in [`patches/sm120-adaptation.patch`](patches/sm120-adaptation.patch):
-   - `arch="121a"` → `arch="120a"` in `inkling_pico12/build.py`, `inkling_wide/build.py`, `inkling_cert/build.py`, `inkling_attn/build.py`, and `inkling_draftbytes/w8gemv.py`
-   - Relax `(12, 1)` check to `in ((12, 0), (12, 1))` in `inkling_attn/patch.py` and `inkling_kv12s/patch.py`
-   - `inkling_scodes` uses FlashInfer's JIT (`supported_major_versions=[12]`) and auto-compiles for `sm_120f` without edits.
+   All upstream CUDA kernels use standard SM80/SM90/SM120 instructions (`mma.sync`, `cp.async`, PDL, FlashInfer CUTLASS SM120 NVFP4 grouped GEMM). Only nvcc's architecture-accelerated suffix (`sm_121a` vs `sm_120a`) and two runtime capability checks blocked `sm_120` (recorded in [`patches/sm120-adaptation.patch`](patches/sm120-adaptation.patch)).
 
-2. **Keep stock SM 120 (RTX 5090-tuned) MoE tiles**
-   `INKLING_KERNELS=moe_tiles` and `INKLING_MOE2=tiles` are intentionally **disabled**. SGLang's stock SM120 NVFP4 MoE tile table (`swap_ab=True, tile_n=32, tile_k=128`) was already tuned on RTX 5090 (`sm_120`, high SM count, ~1.8 TB/s GDDR7), which closely matches RTX PRO 6000 Blackwell. Upstream's tile overrides were tuned away from RTX 5090 specifically for GB10's small SM count and 1/7th memory bandwidth.
+2. **SM 120-native prefill kernels & CUTLASS fusions**
+   - **`inkling_attn` (`sm_120a`)**: Scale-folded `log2e` softmax, warp-wide skip on `o *= alpha`, software-pipelined `ldsm_x4`, static `w8/w4` dispatch (`INKLING_ATTN_W8_FROM=1`), and native SM120 `mxf8f6f4` block-scaled PV (`INKLING_ATTN_MXFP8_PV=1`) while keeping `QK^T`, relative bias, and FP32 `lse`/sinks 100% exact BF16/FP32.
+   - **`inkling_mx8dense` (`b12x`)**: Native SM120 MXFP8 block-scaled dense GEMMs for large-M `qkvr` and `o_proj` prefill projections, pre-packed at model load time before CUDA graph capture.
+   - **`inkling_moefuse` (`sm_120`)**: SM120-tuned `fast_swiglu_quant_1152` (160 threads/CTA, vectorized `uint4` loads, reciprocal caps, ~1.36 TB/s GDDR7) plus a custom zero-SMEM CUTLASS 3.x SM120 epilogue (`FusedW2CombineEpilogue`) firing hardware `red.relaxed.gpu.global.add.noftz.bf16x2` directly into `[tokens, 2304]` BF16 for prefill (`T >= 1024`), eliminating the 292 MiB `down` buffer and `routed_partial` combine kernel.
+   - **`inkling_moe2` + `inkling_scodes`**: SM120-swept NVFP4 MoE tile table paired with `INKLING_SCODES_MAX_TOKENS=768` so 5-bit scale decompression stays on bandwidth-bound decode without penalizing compute-bound prefill.
 
-3. **Disable GB10 bandwidth-wall verify capping and unified-memory workarounds**
-   - `INKLING_VERIFY_CAP` / `DFCAP` (`df-SLDF2x.json`) is left **off** by default because its stopping price `theta` was fitted to GB10's ~240 GB/s bandwidth floor.
-   - `LOAD_NOMMAP=1` (`--weight-loader-disable-mmap`, `MALLOC_MMAP_THRESHOLD_`) and `memguard.sh` are omitted because discrete-VRAM systems do not suffer from GB10's unified-memory page-cache OOM trap (weights load in ~1.2 s with mmap).
+3. **188-SM wave-aligned prefill chunking & `pfuse`/`phoist` tuning**
+   - `MAX_PREFILL_TOKENS=7936` (`62 × 128`) aligns global attention (1,488 CTAs = 7.91 waves), `pfuse loop_mix` (744 CTAs = 3.96 waves), QKVR, and MoE to RTX PRO 6000's 188 SMs instead of spilling a tiny straggler wave at `8192`.
+   - `INKLING_PFUSE_MLP_BM1=16` aligns 1-control MLP mix to 188 SMs; `INKLING_PFUSE_STAGES1=2` stays within SM120's 101 KB shared-memory budget for 6-source hoisted layers.
 
-4. **Text-only mode + right-sized SWA + prefill CUDA graphs ON**
+4. **Disable GB10 bandwidth-wall verify capping and unified-memory workarounds**
+   - `INKLING_VERIFY_CAP` / `DFCAP` is left off (its stopping price was fitted to GB10's ~240 GB/s floor).
+   - `LOAD_NOMMAP=1` and `memguard.sh` are omitted on discrete VRAM.
+
+5. **Text-only mode + right-sized SWA + prefill CUDA graphs ON**
    - `--enable-multimodal` is omitted (required by `inkling_kv12s` and `inkling_prefill` `bias_layout`).
-   - `--swa-full-tokens-ratio 0.025` replaces the default `0.1` (reclaiming ~4 GiB of over-allocated sliding-window KV while still keeping 26,112 SWA tokens — more than 2x what 4 concurrent requests need).
-   - Prefill CUDA graphs remain **ON** (`58` buckets up to `--max-prefill-tokens 8192`, `6.59 GiB`).
+   - `--swa-full-tokens-ratio 0.025` reclaims ~4 GiB of over-allocated SWA KV while keeping 26,112 SWA tokens.
+   - Prefill CUDA graphs stay **ON** (57 wave-aligned buckets up to `7936`, 6.86 GiB).
 
 ---
 
-## Verified Results on RTX PRO 6000 Blackwell Max-Q (96 GiB)
+## Verified Results on RTX PRO 6000 Blackwell Max-Q (96 GiB, 280 W)
 
-Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, driver `595.99.02`, x86_64) sharing the GPU with ~24.3 GiB of co-resident models, pinned image `lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de`:
+Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, 280 W power cap, driver `620.73.04`, x86_64) sharing the GPU with co-resident models, pinned image `lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de`:
 
-| Metric | Baseline (Stock DSpark, BF16 KV, 524K) | This Recipe (DFlash2 + `kv12s` + SM120 Overlays) | Delta |
+| Metric | Original Baseline (Stock DSpark, BF16 KV, 524K) | This Recipe (DFlash2 + `kv12s` + SM120 Overlays) | Delta |
 |---|---:|---:|---:|
 | **Lossless Global KV Capacity** | 524,288 tokens | **1,048,576 tokens** | **+100% (2.0×)** |
-| **Target SWA KV** | 52,352 tok (8.00 GiB) | 26,112 tok (4.00 GiB) | -4.00 GiB |
-| **Draft KV Pool** | 2.40 GiB (scales w/ pool) | **0.22 GiB** (fixed ring) | -2.18 GiB |
-| **Prefill CUDA Graphs** | ON (7.58 GiB @ 16K) | **ON (6.59 GiB @ 8K)** | -0.99 GiB |
-| **Total Inkling VRAM** | 57,488 MiB | 64,946 MiB (7,936 MiB free) | +7.3 GiB for 2× KV |
-| **c1 Code Decode (`T=0`, 256 tok)** | 203.5 tok/s (TTFT 49 ms) | **291.1 tok/s** (TTFT 40 ms) | **+43%** |
-| **c1 Sampled Reasoning (`T=0.8`, 256 tok)** | 265.5 tok/s (TTFT 49 ms) | **460.4 tok/s** (TTFT 56 ms) | **+73%** |
-| **c1 ~10K Cold Prefill** | 14,478 tok/s (TTFT 0.699 s) | **20,571 tok/s** (TTFT 0.492 s) | **+42%** |
-| **c1 Decode After 10K Prefill** | 309.9 tok/s | **403.9 tok/s** | **+30%** |
-| **c4 Concurrent (`T=0`, 256 tok × 4)** | 478.8 agg tok/s | **570.3 agg tok/s** (peak 658.8) | **+19%** |
+| **Target SWA KV** | 52,352 tok (8.00 GiB) | **26,112 tok (4.00 GiB)** | **-4.00 GiB** |
+| **Draft KV Pool** | 2.40 GiB (scales w/ pool) | **0.22 GiB** (fixed ring) | **-2.18 GiB** |
+| **Prefill CUDA Graphs** | ON (7.58 GiB @ 16K) | **ON (6.86 GiB @ 7936)** | **-0.72 GiB** |
+| **Total Inkling VRAM** | 57,488 MiB | **66,896 MiB** (18.4 GiB GPU free) | +9.4 GiB for 2× KV |
+| **c1 Code Decode (`T=0`, 256 tok)** | 203.5 tok/s (TTFT 49 ms) | **328.1 tok/s** median / **392.0** peak (TTFT 44 ms) | **+61%** |
+| **c1 Sampled Reasoning (`T=0.8`, 256 tok)** | 265.5 tok/s (TTFT 49 ms) | **265.1–286.1 tok/s** (TTFT 44 ms) | **+0% to +8%** |
+| **c1 ~10K Cold Prefill** | 14,478 tok/s (TTFT 0.699 s) | **21,247 tok/s** median / **21,411** peak (TTFT **0.476 s**) | **+47%** |
+| **c1 Decode After 10K Prefill** | 309.9 tok/s | **395.8 tok/s** median / **463.2** peak | **+28%** |
+| **c4 Concurrent (`T=0`, 256 tok × 4)** | 478.8 agg tok/s | **702.6 agg tok/s** | **+47%** |
 
-- `inkling_kv12s` is **bit-identical** to BF16 (`24,864 B/token` across 8 global visits; post-benchmark side-slot watermarks: stage 3/18, overflow 0/2048, fallback 0/64).
-- `inkling_phoist` passed its 144-call startup self-test; `inkling_scodes` runs with bitwise warm-up self-checks enabled.
+### Long-Context Cold Prefill (280 W Cap, Unique-Prose Prompts)
+
+| Prompt Length | TTFT | Prefill Throughput | Decode Throughput | Needle-in-a-Haystack |
+|---:|---:|---:|---:|---|
+| **14,664 tok** | 0.668 s | **21,956 tok/s** | 336.0 tok/s | PASS |
+| **29,264 tok** | 1.389 s | **21,074 tok/s** | 316.8 tok/s | — |
+| **58,464 tok** | 3.120 s | **18,736 tok/s** | 291.6 tok/s | — |
+| **116,864 tok** | 7.615 s | **15,346 tok/s** | 249.6 tok/s | PASS (10% & 50%) |
+| **239,504 tok** | 22.338 s | **10,722 tok/s** | 153.7 tok/s | PASS (50%) |
+
+- `inkling_kv12s` is **bit-identical** to BF16 (`24,864 B/token` across 8 global visits; post-benchmark watermarks: stage 4/18, overflow 0/2048, fallback 0/64).
+- `inkling_phoist` passes its 144-call startup self-test; `inkling_scodes` runs with bitwise warm-up self-checks enabled.
+- GPU returns cleanly to `P8` idle (~17 W, 180 MHz SM / 405 MHz mem) within ~25 s after load; sustained load stays at the 280 W Max-Q cap.
+- **Experimental opt-in (`INKLING_ATTN_MXFP8_QK=1`, off by default):** Enables SM120 MXFP8 for `QK^T` in addition to `PV`, reaching **22,500 tok/s** at 14.7K, **16,270 tok/s** at 117K, and **11,795 tok/s** (20.31 s TTFT) at 240K on 280 W. Kept off by default because quantizing `QK^T` slightly perturbs `lse` (`cos ~0.989` on outlier-heavy tensors vs `cos 0.9996` / exact `lse` for the default `INKLING_ATTN_MXFP8_PV=1`).
 
 ---
 
@@ -75,7 +90,7 @@ chmod +x scripts/launch.sh
 ./scripts/launch.sh
 ```
 
-First startup takes ~12–18 minutes while `inkling_attn`, `inkling_scodes`, `inkling_pico12`, `inkling_wide`, `inkling_cert`, and `w8gemv` compile for `sm_120a`/`sm_120f` into `CACHE_DIR` (`~/.cache/inkling2-mini` by default). Every subsequent restart reuses the cached `.so` files.
+First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `inkling_scodes`, `inkling_pico12`, `inkling_wide`, `inkling_cert`, and `w8gemv` compile for `sm_120a`/`sm_120f` into `CACHE_DIR` (`~/.cache/inkling2-mini` by default). Every subsequent restart reuses the cached `.so` files in <1 s.
 
 ### 3. Common Tuning Knobs
 
@@ -86,10 +101,15 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_scodes`, `in
 | `DFLASH2_DIR` | `~/models/Inkling-2-Mini-DFlash2` | DFlash2 drafter path |
 | `CACHE_DIR` | `~/.cache/inkling2-mini` | Persistent JIT cache for compiled `sm_120` extensions |
 | `MAX_RUNNING_REQUESTS` | `4` | Set to `8` for higher concurrency (`INKLING_VATTN=1` is already armed for `bs > 4`) |
-| `MAX_TOTAL_TOKENS` | `1048576` | Sized for shared-GPU use (~65 GiB). On a dedicated 96 GiB card, unset (`""`) or raise to `1800000+` |
+| `MAX_TOTAL_TOKENS` | `1048576` | Sized for shared-GPU use (~67 GiB). On a dedicated 96 GiB card, unset (`""`) or raise to `1800000+` |
 | `MEM_FRACTION` | `0.86` | Raise to `0.88` on a dedicated card |
 | `CONTEXT_LENGTH` | `524288` | Max per-request context (`inkling_kv12s` prefill scratch scales with this: ~2.03 GiB at 512K, ~1.03 GiB at 256K) |
+| `MAX_PREFILL_TOKENS` | `7936` | `62 × 128` wave-aligned to RTX PRO 6000's 188 SMs |
 | `SWA_RATIO` | `0.025` | 26K SWA tokens at 1M global tokens; raise to `0.035–0.04` if running 8 concurrent requests |
+| `INKLING_ATTN_MXFP8_PV` | `1` | Native SM120 MXFP8 `PV` on global prefill (`QK^T` and `lse`/sink remain exact BF16/FP32) |
+| `INKLING_ATTN_MXFP8_QK` | `0` | Experimental opt-in: also quantize `QK^T` to SM120 MXFP8 (+6–10% extra long-context prefill) |
+| `INKLING_MX8DENSE` | `all` | Native SM120 `b12x` MXFP8 for large-M `qkvr` and `o_proj` prefill projections |
+| `INKLING_MOEFUSE` | `all` | SM120 fast `nvfp4_routed_swiglu_quantize` + CUTLASS fused `w2 + combine` (`T >= 1024`) |
 
 ---
 
@@ -97,16 +117,19 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_scodes`, `in
 
 | Switch | Role |
 |---|---|
-| `INKLING_KV12S=1` (`static`) | Lossless 12-bit packed global KV (+33% capacity, 1.33× faster long-context KV reads) |
-| `INKLING_ATTN=prefill_swa,prefill_global` + `INKLING_ATTN_GATE=all` | Fused relative-position bias + gated epilogue for prefill (ported to `sm_120a`) |
+| `INKLING_KV12S=1` (`static`, `SCRATCH_MIN_TOKENS=128`) | Lossless 12-bit packed global KV (+33% capacity, 1.33× faster long-context KV reads) |
+| `INKLING_ATTN=prefill_swa,prefill_global` + `GATE=all` + `W8_FROM=1` + `MXFP8_PV=1` | Scale-folded `log2e` pipelined relative-bias attention + gated epilogue + SM120 MXFP8 `PV` |
+| `INKLING_MX8DENSE=all` | Pre-packed SM120 `b12x` MXFP8 dense GEMMs for large-M `qkvr` and `o_proj` prefill |
+| `INKLING_MOEFUSE=all` | SM120 `fast_swiglu_quant_1152` + CUTLASS 3.x zero-SMEM fused `w2` + `red.bf16x2` combine (`T >= 1024`) |
+| `INKLING_MOE2=tiles` | SM120-swept NVFP4 grouped GEMM tile table across prefill and verify shapes |
+| `INKLING_SCODES=1` (`MAX_TOKENS=768`) | Lossless 5-bit NVFP4 expert scale codes for bandwidth-bound decode/small-M |
 | `INKLING_PREFILL=qkvr_split,bias_layout,quant_once,partial_bf16` | Eliminates redundant QKVR rows, quantizes MoE activations once per token, writes BF16 directly |
-| `INKLING_PFUSE=all`, `INKLING_PFUSE_HOIST=1`, `INKLING_PROLOGUE=1` | Fused prefill loop-message mixes, RMSNorm, and SWA short-conv prologues |
-| `INKLING_PICO12=dense,lmhead,stack1` | Exact 12-bit weight coding for small-M BF16 GEMVs (`<= 16` rows, ported to `sm_120a`) |
-| `INKLING_WIDE=dense,lmhead` (`verify`) | Weight-streaming BF16 GEMM for `17..256` rows (ported to `sm_120a`) |
-| `INKLING_CERT_HEAD=1`, `INKLING_CERT_WIDE=1` | Certified 6-bit LM-head pre-screen for greedy verify steps (ported to `sm_120a`) |
-| `INKLING_SCODES=1` | Lossless 5-bit NVFP4 expert scale codes via FlashInfer JIT (auto-targets `sm_120f`) |
+| `INKLING_PFUSE=all`, `HOIST=1`, `STAGES1=2`, `MLP_BM1=16`, `PROLOGUE=1` | Fused prefill loop-message mixes, RMSNorm, and SWA short-conv prologues tuned for 188 SMs / 101 KB SMEM |
+| `INKLING_PICO12=dense,lmhead,stack1` | Exact 12-bit weight coding for small-M BF16 GEMVs (`<= 16` rows, `sm_120a`) |
+| `INKLING_WIDE=dense,lmhead` (`verify`) | Weight-streaming BF16 GEMM for `17..256` rows (`sm_120a`) |
+| `INKLING_CERT_HEAD=1`, `INKLING_CERT_WIDE=1` | Certified 6-bit LM-head pre-screen for greedy verify steps (`sm_120a`) |
 | `INKLING_VATTN=1` | Compact split-KV verify attention above 32 rows (ready if bumping to `MAX_RUNNING_REQUESTS=8`) |
-| `INKLING_DFLASH_BYTES=mx8,mx8w,hot8` | MXFP8 drafter layers + 64K FP8 hot-vocab candidate head (ported to `sm_120a`) |
+| `INKLING_DFLASH_BYTES=mx8,mx8w,hot8` | MXFP8 drafter layers + 64K FP8 hot-vocab candidate head (`sm_120a`) |
 | `INKLING_DFLASH_PREFIX_TAIL=2048` + `SNAPSHOTS=8` + `DEFER=1` | Prevents empty-ring acceptance drops after prefix-cache hits |
 | `INKLING_DFLASH_PCOPY=12` (`MIN_CTX=8192`) | Prompt-copy n-gram drafts for long-context quoting |
 | `INKLING_PROMPT_TOUCH=1` | Fixes SGLang #53149 SWA prompt-checkpoint LRU eviction in multi-turn agent loops |
@@ -118,8 +141,8 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_scodes`, `in
 
 - `scripts/download.sh` — Pinned, SHA-256-verified downloader for `Inkling-2-Mini` and `Inkling-2-Mini-DFlash2`
 - `scripts/launch.sh` — Generalized Docker launcher for 1× RTX PRO 6000 Blackwell (`sm_120`)
-- `overlay/` — Full `PYTHONPATH` runtime overlay ported to `sm_120` (no SGLang image rebuild required)
-- `patches/sm120-adaptation.patch` — Exact unified diff of the 7 `sm_121` → `sm_120` edits against upstream `knapcio/Inkling-2-Mini-1x-DGX-Spark`
+- `overlay/` — Full `PYTHONPATH` runtime overlay ported and tuned for `sm_120` (no SGLang image rebuild required), including standalone kernel microbenchmarks under `overlay/tools/`
+- `patches/sm120-adaptation.patch` — Unified diff of the initial `sm_121` → `sm_120` port against upstream `knapcio/Inkling-2-Mini-1x-DGX-Spark`
 - `LICENSE` — MIT License preserving upstream copyright
 
 ## Credits
