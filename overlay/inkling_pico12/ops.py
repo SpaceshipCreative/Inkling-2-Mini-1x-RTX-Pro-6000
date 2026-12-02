@@ -24,7 +24,7 @@ class Settings:
     stacked_max_m = 16  # rows per source of a stacked qkvr call taken by pico (<= MAX_ROWS)
     wk = 16  # warps along K per CTA (pico's GemvCfg.wk; the probe's setting)
     pdl = True  # launch with programmatic stream serialization (as the probe did)
-    wo_mt = 0  # 0 = auto (mt=1 when N/16 < SMs <= N/8, e.g. wo_ud N=2304 -> 288 CTAs on 188 SMs), 1, or 2
+    wo_mt = 2  # 2 = default (1 wave of 144 CTAs on 188 SMs beats 2 waves of 288 at M=16), 1 = force mt=1, 0 = auto
     stack1 = False  # `stack1`: stacked calls of more than 16 rows read the one coded qkvr once (range kernels, no kv pack)
     stack1_kv_mt = 1  # n-tiles of 8 rows per warp in the stack1 k/v range call (2 needs k/v bounds that are multiples of 16)
     stack1_fuse = False  # stack1 at M <= 8 rows a source: the q and the k/v range in one launch (gemv_stacked)

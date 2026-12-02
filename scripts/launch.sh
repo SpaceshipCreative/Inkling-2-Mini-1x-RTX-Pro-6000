@@ -45,8 +45,9 @@ MAX_JOBS="${MAX_JOBS:-8}"
 # Upstream v2.9.5-v2.9.8 + SM120 v2 kernel knobs (override any env var to A/B test):
 KV12S_SETTLE="${KV12S_SETTLE:-shared}"             # shared (77 fewer launches/step, exact), 1 (batched), or 0
 KV12S_INKERNEL_BIAS="${KV12S_INKERNEL_BIAS:-0}"    # opt-in: 1 = in-kernel rel_bias in global kv12s verify partials
-KV12S_SPLIT_MULT="${KV12S_SPLIT_MULT:-2}"          # split-KV SM multiplier (2=stock; sweep 3/4 on 188 SMs)
-KV12S_BLOCK_N="${KV12S_BLOCK_N:-0}"                # 0=stock(32), or 64/128
+VATTN_BIAS_MIN_TOKENS="${VATTN_BIAS_MIN_TOKENS:-33}"  # set to 1 alongside KV12S_INKERNEL_BIAS=1 to test at c1-c4
+KV12S_SPLIT_MULT="${KV12S_SPLIT_MULT:-2}"          # split-KV SM multiplier (2=measured optimal on 188 SMs)
+KV12S_BLOCK_N="${KV12S_BLOCK_N:-64}"               # 64 (+20.4% bs=1, +8.8% bs=4 on SM120, exact), 0=stock(32)
 DFLASH_CTX8="${DFLASH_CTX8:-0}"                    # opt-in: 1 = b12x MXFP8 drafter context projections, 0 = BF16
 DFLASH_FUSED_ACCEPT="${DFLASH_FUSED_ACCEPT:-0}"    # opt-in: 1 = sparse-q fused sampled accept (T > 0 workloads)
 DFLASH_FUSED_MIN_BS="${DFLASH_FUSED_MIN_BS:-4}"    # smallest batch served by sparse-q fused accept
@@ -54,7 +55,7 @@ INKLING_PADX="${INKLING_PADX:-0}"                  # opt-in: 1 = skip MoE work o
 INKLING_MOE2_MXFP8="${INKLING_MOE2_MXFP8:-none}"   # none, or SM120-swept MXFP8 tile spec for layers 20-23
 INKLING_MOEFUSE_W2_MODE="${INKLING_MOEFUSE_W2_MODE:-auto}"  # auto (swap64<=1792, swap128<=3072, noswap above) | noswap | swap64 | swap128
 INKLING_MOEFUSE_W13="${INKLING_MOEFUSE_W13:-0}"    # opt-in: 1 = zero-SMEM fused w13+swiglu+quant_known_amax
-INKLING_PICO12_WO_MT="${INKLING_PICO12_WO_MT:-0}"  # 0=auto (mt=1 on 188 SMs for wo_ud -> 288 CTAs, bit-exact), 1, or 2
+INKLING_PICO12_WO_MT="${INKLING_PICO12_WO_MT:-2}"  # 2=default (1 wave of 144 CTAs beats mt=1 at M=16 on 188 SMs), 1=force mt=1
 INKLING_PICO12_STACK1_FUSE="${INKLING_PICO12_STACK1_FUSE:-0}"  # opt-in: 1 = fused 1-launch stack1 at M <= 8
 INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-}"     # optional override, e.g. "wo=4,qkvr=1,head=1"
 INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"  # optional override, e.g. "qkvr=96,wo=32,head=256"
@@ -116,6 +117,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_KV12S_FALLBACK_PAGES=64 \
   -e INKLING_KV12S_PREFILL_SCRATCH_MIN_TOKENS=128 \
   -e INKLING_VATTN=1 \
+  -e INKLING_VATTN_BIAS_MIN_TOKENS="$VATTN_BIAS_MIN_TOKENS" \
   -e INKLING_ATTN=prefill_swa,prefill_global \
   -e INKLING_ATTN_GATE=all \
   -e INKLING_ATTN_W8_FROM=1 \

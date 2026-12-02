@@ -288,32 +288,50 @@ __global__ void quantize_active_k_mxfp8(const __nv_bfloat16* __restrict__ k,
   }
 }
 
-// Direct kv12s -> MXFP8 V (eliminates BF16 V PrefixScratch write + read round-trip).
-// Grid: (num_dst, kv_heads, 4), Block: 128. Each CTA unpacks 32 keys of V into SMEM and writes coalesced v_fp8/v_sf.
-__global__ void unpack_kv12s_v_mxfp8(const inkling_attn::PackedKVView pv,
-                                     const int* __restrict__ ids,
-                                     const int* __restrict__ ends,
-                                     uint8_t* __restrict__ v_fp8,
-                                     uint8_t* __restrict__ v_sf) {
-  const int dst_page = blockIdx.x;
+// Fused direct kv12s -> BF16 K scratch + MXFP8 V (1 launch, page-grouped grid (4, kv_heads, num_dst),
+// CTA-uniform hoisted flag/ref loads, zero BF16 V DRAM round-trip).
+__global__ void unpack_kv12s_kv_bf16_mxv(const inkling_attn::PackedKVView pv,
+                                         const int* __restrict__ ids,
+                                         const int* __restrict__ ends,
+                                         __nv_bfloat16* __restrict__ k_bf16,
+                                         long long k_sp, long long k_ss, long long k_sh,
+                                         uint8_t* __restrict__ v_fp8,
+                                         uint8_t* __restrict__ v_sf) {
+  const int b32 = blockIdx.x;       // 0..3 (page_size == 128)
   const int h = blockIdx.y;
-  const int b32 = blockIdx.z;  // 0..3 (page_size == 128)
+  const int dst_page = blockIdx.z;
   const int end = ends[dst_page];
   const int row0 = b32 << 5;
   if (end <= row0) return;
 
-  __shared__ __align__(16) __nv_bfloat16 sV_bf[32][kD];
-  __shared__ __align__(16) uint32_t s_out[kD][8];
-
   const int phys = ids[dst_page];
+  const bool page_ok = phys > 0 && phys < pv.num_pages;
+  const long long start = page_ok ? static_cast<long long>(phys) * pv.packed_stride : 0;
+  const int flag = page_ok ? pv.flags[start / sizeof(int)] : 0;
+  const int ref_k = (flag == 1) ? pv.overflow_ref[start / sizeof(int) + h * 2] : 0;
+  const int ref_v = (flag == 1) ? pv.overflow_ref[start / sizeof(int) + h * 2 + 1] : 0;
+
   const int tid = threadIdx.x;
   const int dim = (tid & 15) * 8;
   const int r_base = tid >> 4;  // 0..7
+
+  // Pass 1: unpack K directly to BF16 K scratch (coalesced 16-byte stores, zero SMEM).
+  __nv_bfloat16* k_dst = k_bf16 + static_cast<long long>(dst_page) * k_sp + static_cast<long long>(h) * k_sh + dim;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int row = row0 + r_base + i * 8;
+    const uint4 vec = inkling_attn::unpack_kv12s_vec8_hoisted(pv, start, flag, ref_k, 0, h, row, dim, row < end);
+    *reinterpret_cast<uint4*>(k_dst + static_cast<long long>(row) * k_ss) = vec;
+  }
+
+  // Pass 2: unpack V into SMEM -> quantize to UE8M0 + permuted e4m3 -> coalesced uint4 writes.
+  __shared__ __align__(16) __nv_bfloat16 sV_bf[32][kD];
+  __shared__ __align__(16) uint32_t s_out[kD][8];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int r = r_base + i * 8;
     const int row = row0 + r;
-    const uint4 vec = inkling_attn::unpack_kv12s_vec8(pv, phys, /*kind=V=*/1, h, row, dim, row < end);
+    const uint4 vec = inkling_attn::unpack_kv12s_vec8_hoisted(pv, start, flag, ref_v, 1, h, row, dim, row < end);
     *reinterpret_cast<uint4*>(&sV_bf[r][dim]) = vec;
   }
   __syncthreads();
@@ -349,31 +367,110 @@ __global__ void unpack_kv12s_v_mxfp8(const inkling_attn::PackedKVView pv,
   g_u4[d + kD] = s_u4[d + kD];
 }
 
-// Direct kv12s -> BF16 K scratch (skips V completely; coalesced 16-byte stores).
-// Grid: (num_dst, kv_heads, 4), Block: 128.
-__global__ void unpack_kv12s_k_bf16(const inkling_attn::PackedKVView pv,
-                                    const int* __restrict__ ids,
-                                    const int* __restrict__ ends,
-                                    __nv_bfloat16* __restrict__ k_bf16,
-                                    long long k_sp, long long k_ss, long long k_sh) {
-  const int dst_page = blockIdx.x;
+// Fused direct kv12s -> MXFP8 K (optionally K-mean smoothed) + MXFP8 V (1 launch, page-grouped grid (4, kv_heads, num_dst)).
+// Eliminates BOTH BF16 K and BF16 V scratch round-trips and shares page metadata + SMEM buffer across K and V.
+__global__ void unpack_kv12s_kv_mxk_mxv(const inkling_attn::PackedKVView pv,
+                                        const int* __restrict__ ids,
+                                        const int* __restrict__ ends,
+                                        const float* __restrict__ k_mean,
+                                        uint8_t* __restrict__ k_fp8,
+                                        uint8_t* __restrict__ k_sf,
+                                        uint8_t* __restrict__ v_fp8,
+                                        uint8_t* __restrict__ v_sf) {
+  const int b32 = blockIdx.x;
   const int h = blockIdx.y;
-  const int b32 = blockIdx.z;
+  const int dst_page = blockIdx.z;
   const int end = ends[dst_page];
   const int row0 = b32 << 5;
   if (end <= row0) return;
 
   const int phys = ids[dst_page];
+  const bool page_ok = phys > 0 && phys < pv.num_pages;
+  const long long start = page_ok ? static_cast<long long>(phys) * pv.packed_stride : 0;
+  const int flag = page_ok ? pv.flags[start / sizeof(int)] : 0;
+  const int ref_k = (flag == 1) ? pv.overflow_ref[start / sizeof(int) + h * 2] : 0;
+  const int ref_v = (flag == 1) ? pv.overflow_ref[start / sizeof(int) + h * 2 + 1] : 0;
+
+  __shared__ __align__(16) __nv_bfloat16 s_bf[32][kD];
+  __shared__ __align__(16) uint32_t s_out[kD][8];
+
   const int tid = threadIdx.x;
   const int dim = (tid & 15) * 8;
   const int r_base = tid >> 4;
-  __nv_bfloat16* page_dst = k_bf16 + static_cast<long long>(dst_page) * k_sp + static_cast<long long>(h) * k_sh + dim;
+  const int d = tid;
+
+  // Pass 1: unpack K -> SMEM -> MXFP8 K + k_sf
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const int row = row0 + r_base + i * 8;
-    const uint4 vec = inkling_attn::unpack_kv12s_vec8(pv, phys, /*kind=K=*/0, h, row, dim, row < end);
-    *reinterpret_cast<uint4*>(page_dst + static_cast<long long>(row) * k_ss) = vec;
+    const int r = r_base + i * 8;
+    const int row = row0 + r;
+    const uint4 vec = inkling_attn::unpack_kv12s_vec8_hoisted(pv, start, flag, ref_k, 0, h, row, dim, row < end);
+    *reinterpret_cast<uint4*>(&s_bf[r][dim]) = vec;
   }
+  __syncthreads();
+
+  const int blk = tid >> 5;
+  const int lane = tid & 31;
+  const float mu = k_mean != nullptr ? k_mean[static_cast<long long>(h) * kD + d] : 0.f;
+  const int valid_rows = min(32, end - row0);
+  for (int r = 0; r < valid_rows; ++r) {
+    const int slot = row0 + r;
+    const float val = __bfloat162float(s_bf[r][d]) - mu;
+    float amax = fabsf(val);
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    float inv_s;
+    const uint8_t sf = amax_to_ue8m0(amax, inv_s);
+    const uint16_t p = pack_e4m3x2(val * inv_s, 0.f);
+    const long long out_row = (static_cast<long long>(dst_page) * 128 + slot) * pv.kv_heads + h;
+    k_fp8[out_row * kD + d] = static_cast<uint8_t>(p & 0xffu);
+    if (lane == 0) {
+      const int b64 = slot >> 6;
+      const int r64 = slot & 63;
+      const long long sf_idx = (((static_cast<long long>(dst_page) * 2 + b64) * pv.kv_heads + h) * 64 + r64) * 4 + blk;
+      k_sf[sf_idx] = sf;
+    }
+  }
+  __syncthreads();
+
+  // Pass 2: unpack V -> SMEM -> MXFP8 V + v_sf (reusing s_bf!)
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = r_base + i * 8;
+    const int row = row0 + r;
+    const uint4 vec = inkling_attn::unpack_kv12s_vec8_hoisted(pv, start, flag, ref_v, 1, h, row, dim, row < end);
+    *reinterpret_cast<uint4*>(&s_bf[r][dim]) = vec;
+  }
+  __syncthreads();
+
+  float vals[32];
+  float amax = 0.f;
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    const float x = __bfloat162float(s_bf[j][d]);
+    vals[j] = x;
+    amax = fmaxf(amax, fabsf(x));
+  }
+  float inv_s;
+  const uint8_t sf = amax_to_ue8m0(amax, inv_s);
+  const long long base_sf_idx = ((static_cast<long long>(dst_page) * 4 + b32) * pv.kv_heads + h) * kD;
+  v_sf[base_sf_idx + d] = sf;
+
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+#pragma unroll
+    for (int qd = 0; qd < 4; ++qd) {
+      const int k0 = 16 * half + 2 * qd;
+      s_out[d][half * 4 + qd] = pack_e4m3x4(
+          vals[k0] * inv_s, vals[k0 + 1] * inv_s, vals[k0 + 8] * inv_s, vals[k0 + 9] * inv_s);
+    }
+  }
+  __syncthreads();
+
+  const uint4* s_u4 = reinterpret_cast<const uint4*>(s_out);
+  uint4* g_u4 = reinterpret_cast<uint4*>(v_fp8 + base_sf_idx * 32);
+  g_u4[d] = s_u4[d];
+  g_u4[d + kD] = s_u4[d + kD];
 }
 
 // Fast strided batch-wide K channel mean directly from kv12s (for direct kv12s + MXFP8_QK smoothing).
@@ -454,60 +551,6 @@ __global__ void compute_k_mean_kv12s(const inkling_attn::PackedKVView pv,
     tot_sum += s_acc[i][tid];
   }
   k_mean[static_cast<long long>(h) * kD + tid] = tot_cnt > 0 ? (tot_sum / static_cast<float>(tot_cnt)) : 0.f;
-}
-
-// Direct kv12s -> MXFP8 K (eliminates BF16 K scratch round-trip completely when MXFP8_QK=1).
-// Grid: (num_dst, kv_heads, 4), Block: 128.
-__global__ void unpack_kv12s_k_mxfp8(const inkling_attn::PackedKVView pv,
-                                     const int* __restrict__ ids,
-                                     const int* __restrict__ ends,
-                                     const float* __restrict__ k_mean,
-                                     uint8_t* __restrict__ k_fp8,
-                                     uint8_t* __restrict__ k_sf) {
-  const int dst_page = blockIdx.x;
-  const int h = blockIdx.y;
-  const int b32 = blockIdx.z;
-  const int end = ends[dst_page];
-  const int row0 = b32 << 5;
-  if (end <= row0) return;
-
-  __shared__ __align__(16) __nv_bfloat16 sK_bf[32][kD];
-  const int phys = ids[dst_page];
-  const int tid = threadIdx.x;
-  const int dim = (tid & 15) * 8;
-  const int r_base = tid >> 4;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int r = r_base + i * 8;
-    const int row = row0 + r;
-    const uint4 vec = inkling_attn::unpack_kv12s_vec8(pv, phys, /*kind=K=*/0, h, row, dim, row < end);
-    *reinterpret_cast<uint4*>(&sK_bf[r][dim]) = vec;
-  }
-  __syncthreads();
-
-  const int d = tid;
-  const int blk = tid >> 5;
-  const int lane = tid & 31;
-  const float mu = k_mean != nullptr ? k_mean[static_cast<long long>(h) * kD + d] : 0.f;
-  const int valid_rows = min(32, end - row0);
-  for (int r = 0; r < valid_rows; ++r) {
-    const int slot = row0 + r;
-    const float val = __bfloat162float(sK_bf[r][d]) - mu;
-    float amax = fabsf(val);
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-    float inv_s;
-    const uint8_t sf = amax_to_ue8m0(amax, inv_s);
-    const uint16_t p = pack_e4m3x2(val * inv_s, 0.f);
-    const long long out_row = (static_cast<long long>(dst_page) * 128 + slot) * pv.kv_heads + h;
-    k_fp8[out_row * kD + d] = static_cast<uint8_t>(p & 0xffu);
-    if (lane == 0) {
-      const int b64 = slot >> 6;
-      const int r64 = slot & 63;
-      const long long sf_idx = (((static_cast<long long>(dst_page) * 2 + b64) * pv.kv_heads + h) * 64 + r64) * 4 + blk;
-      k_sf[sf_idx] = sf;
-    }
-  }
 }
 
 struct MxParams {

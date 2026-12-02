@@ -522,8 +522,8 @@ void fwd_mx_packed(const torch::Tensor& q, const std::vector<torch::Tensor>& pac
   const auto pv = parse_packed_kv(packed_kv, q.device());
   const int64_t hkv = pv.kv_heads;
   TORCH_CHECK(H > 0 && H % hkv == 0, "inkling_attn: q heads must be a multiple of kv heads");
-  TORCH_CHECK(num_dst >= 0 && num_dst <= ids.size(0) && num_dst <= ends.size(0) && num_dst <= v_fp8.size(0) &&
-                  num_dst <= v_sf.size(0),
+  TORCH_CHECK(num_dst >= 0 && num_dst <= 65535 && num_dst <= ids.size(0) && num_dst <= ends.size(0) &&
+                  num_dst <= v_fp8.size(0) && num_dst <= v_sf.size(0),
               "inkling_attn: invalid num_dst for fwd_mx_packed");
   TORCH_CHECK(ids.is_cuda() && ends.is_cuda() && ids.device() == q.device() && ends.device() == q.device() &&
                   ids.scalar_type() == at::kInt && ends.scalar_type() == at::kInt &&
@@ -556,16 +556,14 @@ void fwd_mx_packed(const torch::Tensor& q, const std::vector<torch::Tensor>& pac
 
   float* k_mean_ptr = nullptr;
   if (num_dst > 0) {
-    const dim3 g_unpack(static_cast<unsigned>(num_dst), static_cast<unsigned>(hkv), 4u);
-    inkling_attn_mx::unpack_kv12s_v_mxfp8<<<g_unpack, 128, 0, stream>>>(
-        pv, ids.data_ptr<int>(), ends.data_ptr<int>(), v_fp8.data_ptr<uint8_t>(), v_sf.data_ptr<uint8_t>());
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-
+    // Page-grouped grid (4 chunks x kv_heads x num_dst) so all 32 CTAs of each page share L2/TLB metadata.
+    const dim3 g_unpack(4u, static_cast<unsigned>(hkv), static_cast<unsigned>(num_dst));
     if (!mx_qk) {
-      inkling_attn_mx::unpack_kv12s_k_bf16<<<g_unpack, 128, 0, stream>>>(
+      inkling_attn_mx::unpack_kv12s_kv_bf16_mxv<<<g_unpack, 128, 0, stream>>>(
           pv, ids.data_ptr<int>(), ends.data_ptr<int>(),
           reinterpret_cast<__nv_bfloat16*>(k_bf16->data_ptr()),
-          k_bf16->stride(0), k_bf16->stride(1), k_bf16->stride(2));
+          k_bf16->stride(0), k_bf16->stride(1), k_bf16->stride(2),
+          v_fp8.data_ptr<uint8_t>(), v_sf.data_ptr<uint8_t>());
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
       if (smooth_k) {
@@ -578,9 +576,10 @@ void fwd_mx_packed(const torch::Tensor& q, const std::vector<torch::Tensor>& pac
             pv, ids.data_ptr<int>(), ends.data_ptr<int>(), static_cast<int>(num_dst), k_mean_ptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
       }
-      inkling_attn_mx::unpack_kv12s_k_mxfp8<<<g_unpack, 128, 0, stream>>>(
+      inkling_attn_mx::unpack_kv12s_kv_mxk_mxv<<<g_unpack, 128, 0, stream>>>(
           pv, ids.data_ptr<int>(), ends.data_ptr<int>(), k_mean_ptr,
-          k_fp8->data_ptr<uint8_t>(), k_sf->data_ptr<uint8_t>());
+          k_fp8->data_ptr<uint8_t>(), k_sf->data_ptr<uint8_t>(),
+          v_fp8.data_ptr<uint8_t>(), v_sf.data_ptr<uint8_t>());
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
   }

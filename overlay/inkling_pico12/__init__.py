@@ -104,7 +104,7 @@ def config_from_env(env=None):
     stacked = _int_env(env, "INKLING_PICO12_STACKED_MAX_M", 16, 0, 16)
     wk = _int_env(env, "INKLING_PICO12_WK", 16, 1, 16)
     pdl = _int_env(env, "INKLING_PICO12_PDL", 1, 0, 1)
-    wo_mt = _int_env(env, "INKLING_PICO12_WO_MT", 0, 0, 2)  # 0=auto (mt=1 when N/16 < SMs <= N/8), 1, or 2
+    wo_mt = _int_env(env, "INKLING_PICO12_WO_MT", 2, 0, 2)  # 2=default (1 wave on 188 SMs), 1=force mt=1, 0=auto
     kv_mt = _int_env(env, "INKLING_PICO12_STACK1_KV_MT", 1, 1, 2)
     fuse = _int_env(env, "INKLING_PICO12_STACK1_FUSE", 0, 0, 1)
     std = env.get("INKLING_PICO12_STD", "c++20").strip() or "c++20"

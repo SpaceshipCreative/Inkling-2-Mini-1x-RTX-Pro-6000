@@ -342,8 +342,8 @@ def test_direct_kv12s(dev, flush, reps):
     check("direct_kv12s_cuda_graph", torch.equal(y_cg, y_ref) and torch.equal(lse_cg, lse_ref),
           f"max_y={(y_cg.float() - y_ref.float()).abs().max().item():.2e}")
 
-    # Benchmark end-to-end gather + attention at 32K and 64K context
-    for ctx in (32768, 65536):
+    # Benchmark end-to-end gather + attention at 32K, 64K, and 128K context
+    for ctx in (32768, 65536, 131072):
         T = 7936
         lay_b, pt_b, _, _ = _make_kv12s_layer(dev, ctx, hkv=HKV, seed=35)
         cap_b = (ctx + PAGE - 1) // PAGE + 4
@@ -400,12 +400,12 @@ def test_moefuse(dev, flush, reps):
     E, TOPK, H, INTER = 128, 8, 2304, 1152
     torch.manual_seed(44)
     w13 = torch.randint(0, 256, (E, 2 * INTER, H // 2), dtype=torch.uint8, device=dev)
-    w13_sf_3d = _swizzle_blockscale((torch.rand((E, 2 * INTER, H // 16), device=dev) * 1.5 + 0.25).to(torch.float8_e4m3fn))
+    w13_sf_3d = _swizzle_blockscale((torch.rand((E, 2 * INTER, H // 16), device=dev) * 1.5 + 0.25).to(torch.float8_e4m3fn)).view(torch.uint8)
     w13_amax = torch.rand(E, dtype=torch.float32, device=dev) * 2.0 + 0.5
     w13_denom = torch.tensor([1.0], dtype=torch.float32, device=dev)
 
     w2 = torch.randint(0, 256, (E, H, INTER // 2), dtype=torch.uint8, device=dev)
-    w2_sf_3d = _swizzle_blockscale((torch.rand((E, H, INTER // 16), device=dev) * 1.5 + 0.25).to(torch.float8_e4m3fn))
+    w2_sf_3d = _swizzle_blockscale((torch.rand((E, H, INTER // 16), device=dev) * 1.5 + 0.25).to(torch.float8_e4m3fn)).view(torch.uint8)
     w2_amax = torch.rand(E, dtype=torch.float32, device=dev) * 2.0 + 0.5
     w2_denom = torch.tensor([1.0], dtype=torch.float32, device=dev)
 
@@ -485,8 +485,7 @@ def test_pico12(dev, flush, reps):
     torch.manual_seed(55)
     w = (torch.randn(2304, 3072, device=dev, dtype=torch.bfloat16) * 0.05).contiguous()
     pack = ops.encode(w, "layer.0.attn.wo_ud")
-    check("pico12_auto_wo_mt", pack.mt == 1 or ops._sm_count() <= 144,
-          f"sms={ops._sm_count()} auto_mt={pack.mt}")
+    check("pico12_default_wo_mt", pack.mt == 2, f"sms={ops._sm_count()} default_mt={pack.mt}")
     for M in (1, 4, 8, 16):
         x = (torch.randn(M, 3072, device=dev, dtype=torch.bfloat16) * 0.5).contiguous()
         out1 = torch.empty((M, 2304), device=dev, dtype=torch.bfloat16)
@@ -549,11 +548,13 @@ def test_kv12s_decode(dev, flush, reps):
         r[..., :16] = torch.randn(T, H, 16, device=dev, dtype=torch.bfloat16) * 0.5
         rel_bias = torch.einsum("thd,de->the", r[..., :16], proj).contiguous()
         t_mat = bench_us(lambda: partials(layer, q, pt, seq_k, torch.einsum("thd,de->the", r[..., :16], proj), scale, device_metadata=True), reps=reps, flush=flush)
-        t_ik = bench_us(lambda: inkernel_bias_partials(layer, q, pt, seq_k, r, proj, scale, device_metadata=True), reps=reps, flush=flush)
-        print(f"  [BENCH] kv12s verify bs={bs} ctx={sk}: einsum+partials={t_mat:6.1f}us -> inkernel_bias={t_ik:6.1f}us ({(1-t_ik/t_mat)*100:+5.1f}%)", flush=True)
-        row = []
         span = pt.shape[1] * PAGE
-        for sm_m, bn in ((2, 32), (2, 64), (3, 32), (3, 64), (4, 32), (4, 64)):
+        sp64 = max(1, min(2 * sms // max(1, bs * HKV), 64, (span + 63) // 64))
+        t_ik32 = bench_us(lambda: inkernel_bias_partials(layer, q, pt, seq_k, r, proj, scale, device_metadata=True), reps=reps, flush=flush)
+        t_ik64 = bench_us(lambda: inkernel_bias_partials(layer, q, pt, seq_k, r, proj, scale, config=(sp64, 64), device_metadata=True), reps=reps, flush=flush)
+        print(f"  [BENCH] kv12s verify bs={bs} ctx={sk}: einsum+p32={t_mat:6.1f}us | ik_bn32={t_ik32:6.1f}us ({(1-t_ik32/t_mat)*100:+5.1f}%) | ik_bn64={t_ik64:6.1f}us ({(1-t_ik64/t_mat)*100:+5.1f}%)", flush=True)
+        row = []
+        for sm_m, bn in ((2, 32), (2, 64), (2, 128), (3, 64), (4, 64)):
             sp = max(1, min(sm_m * sms // max(1, bs * HKV), 64, (span + bn - 1) // bn))
             t_c = bench_us(lambda sp=sp, bn=bn: partials(layer, q, pt, seq_k, rel_bias, scale, config=(sp, bn), device_metadata=True), reps=reps, flush=flush)
             row.append(f"m{sm_m}/bn{bn}(s={sp})={t_c:.0f}us")
