@@ -63,7 +63,7 @@ def cell_bytes(heads=HEADS, visits=VISITS):
 def fixed_bytes(running, verify_rows, *, overlap, heads=HEADS, visits=VISITS):
     """Packed bytes outside the per-token envelopes, charged before the token budget."""
     from . import side_count
-    from .patch import _FA4_WORKSPACE, _scratch_pages
+    from .patch import _FA4_WORKSPACE, _bf16_scratch_mode, _prefix_scratch_bytes, _scratch_pages
     from .storage import EVENT_WORDS, FALLBACK_PAGES
 
     if _FA4_WORKSPACE:
@@ -71,7 +71,8 @@ def fixed_bytes(running, verify_rows, *, overlap, heads=HEADS, visits=VISITS):
     overflow = side_count("INKLING_KV12S_OVERFLOW_HEADS", "2048", 1)
     slots = stage_slots(running, verify_rows, overlap=overlap) + FALLBACK_PAGES
     lanes = visits * (arenas_bytes(heads, slots, overflow) + 4 * (slots + overflow + EVENT_WORDS))
-    scratch = 2 * max(0, _scratch_pages()) * PAGE * heads * DIM * 2
+    smode = _bf16_scratch_mode()
+    scratch = _prefix_scratch_bytes(max(0, _scratch_pages()), heads, mode=smode, include_mx=(smode != "full"))
     sink = visits * Layout(heads).size  # the padding page 0 carries an envelope too
     return lanes + workspace_bytes(heads) + scratch + sink
 
@@ -141,12 +142,14 @@ def make_pool_class():
             self.k_buffer = _NoRowView([None] * self.layer_num)
             self.v_buffer = _NoRowView([None] * self.layer_num)
             scratch_pages = _scratch_pages()
+            smode = PrefixScratch.serving_mode()
             if scratch_pages > 0 and not _PREFIX_SCRATCH:
-                _PREFIX_SCRATCH.append(PrefixScratch(scratch_pages, heads, self.device))
+                _PREFIX_SCRATCH.append(PrefixScratch(scratch_pages, heads, self.device, mode=smode))
             GUARD[:] = [SideGuard(self.layers, locks, events, prefill_tokens=cfg["prefill_tokens"], page=PAGE)]
             LOG.info("inkling_kv12s: static packed store, %d visits x %d pages, %d B/token, %d staging slots "
-                     "per visit, prefix scratch %d pages", self.layer_num, self.num_pages,
-                     stride // PAGE, slots, scratch_pages)
+                     "per visit, prefix scratch %d pages (bf16_mode=%s, %.2f GiB)", self.layer_num, self.num_pages,
+                     stride // PAGE, slots, scratch_pages, smode,
+                     PrefixScratch.nbytes(scratch_pages, heads, mode=smode) / 2**30)
 
         def get_kv_size_bytes(self):
             return self.raw.numel(), 0

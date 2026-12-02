@@ -454,9 +454,17 @@ class PrefixScratch:
     to the pool budget (growing it per call let the caching allocator keep every
     smaller copy); a larger batch keeps the packed in-kernel loader."""
 
-    def __init__(self, max_pages, heads, device):
+    def __init__(self, max_pages, heads, device, *, mode="full"):
+        if mode not in ("full", "k_only", "none"):
+            raise ValueError(f"inkling_kv12s: invalid PrefixScratch mode {mode!r}")
         self.max_pages = max_pages
-        self.buffer = torch.empty(2 * max_pages * PAGE * heads * DIM, dtype=torch.int16, device=device)
+        self.mode = mode
+        planes = 0 if mode == "none" else (1 if mode == "k_only" else 2)
+        self.buffer = (
+            torch.empty(planes * max_pages * PAGE * heads * DIM, dtype=torch.int16, device=device)
+            if planes > 0
+            else None
+        )
         # Pre-allocate inkling_attn MXFP8 scratch outside CUDA graph capture when MXFP8 prefill is enabled.
         try:
             from inkling_attn import ops as attn_ops
@@ -466,8 +474,14 @@ class PrefixScratch:
             pass
 
     @staticmethod
-    def nbytes(max_pages, heads):
-        return 2 * max_pages * PAGE * heads * DIM * 2
+    def serving_mode(scratch_min_tokens=None):
+        from .patch import _bf16_scratch_mode
+        return _bf16_scratch_mode(scratch_min_tokens=scratch_min_tokens)
+
+    @staticmethod
+    def nbytes(max_pages, heads, *, mode="full", include_mx=False):
+        from .patch import _prefix_scratch_bytes
+        return _prefix_scratch_bytes(max_pages, heads, mode=mode, include_mx=include_mx)
 
     def gather_meta_eager(self, layer, q, page_table, seq_k, cu_q):
         """Remap active pages into scratch slots without decoding K/V to BF16 (for direct kv12s -> MXFP8)."""
@@ -491,10 +505,13 @@ class PrefixScratch:
         count = len(ends)
         if count > self.max_pages:
             return None
-        need = 2 * count * PAGE * layer.heads * DIM
-        if need > self.buffer.numel():
-            return None
-        k_buf = self.buffer[:count * PAGE * layer.heads * DIM].view(count, PAGE, layer.heads, DIM).view(torch.bfloat16)
+        if self.buffer is None:
+            k_buf = None
+        else:
+            need = count * PAGE * layer.heads * DIM
+            if need > self.buffer.numel():
+                return None
+            k_buf = self.buffer[:need].view(count, PAGE, layer.heads, DIM).view(torch.bfloat16)
         table = torch.zeros_like(page_table)
         if width:
             table[:len(lengths), :width] = torch.tensor(remapped, dtype=torch.int32, device=layer.device)
@@ -524,7 +541,11 @@ class PrefixScratch:
         rows = (seq[:, None] - col[None, :] * PAGE).clamp(0, PAGE)
         ends = torch.zeros(cap + 1, dtype=torch.int32, device=device)
         ends.scatter_(0, dest, torch.where(use, rows, 0).reshape(-1).to(torch.int32))
-        k_buf = self.buffer[:cap * PAGE * layer.heads * DIM].view(cap, PAGE, layer.heads, DIM).view(torch.bfloat16)
+        k_buf = (
+            None
+            if self.buffer is None
+            else self.buffer[:cap * PAGE * layer.heads * DIM].view(cap, PAGE, layer.heads, DIM).view(torch.bfloat16)
+        )
         return ids, ends, cap, k_buf, table, fits
 
     def gather(self, layer, q, page_table, seq_k, cu_q):
@@ -548,6 +569,9 @@ class PrefixScratch:
         count = len(ends)
         if count > self.max_pages:
             return None
+        if self.mode != "full" or self.buffer is None:
+            # Eager fallback when BF16 scratch was elided by direct MXFP8: allocate bounded temporary.
+            return gather_for_fa4(layer, q, page_table, seq_k, cu_q)
         need = 2 * count * PAGE * layer.heads * DIM
         if need > self.buffer.numel():
             return None
@@ -571,6 +595,8 @@ class PrefixScratch:
         the sink. Returns (k, v, table, fits); `fits` is a device bool that is false
         when the batch needs more slots than the scratch holds, and the caller then
         reads the packed store directly (nothing was gathered)."""
+        if self.mode != "full" or self.buffer is None:
+            raise RuntimeError("inkling_kv12s: gather_captured requires mode='full' BF16 PrefixScratch")
         cap = self.max_pages
         if cap < 2:
             raise ValueError("inkling_kv12s: a captured prefix scratch needs at least two pages")

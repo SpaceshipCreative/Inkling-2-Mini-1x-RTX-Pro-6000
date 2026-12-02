@@ -46,6 +46,45 @@ _ALLOW_UNBOUNDED_GATHER = False
 # Below this many new rows the per-visit decode of the whole prefix outweighs the
 # packed loader's slower tiles (128K prefix: ~5 ms decode per visit).
 _SCRATCH_MIN_TOKENS = int(os.environ.get("INKLING_KV12S_PREFILL_SCRATCH_MIN_TOKENS", "512"))
+
+
+def _bf16_scratch_mode(scratch_min_tokens=None):
+    """Return 'none', 'k_only', or 'full' for BF16 prefix scratch allocation (Triton-free).
+
+    When direct kv12s -> MXFP8 covers every token count >= scratch_min_tokens:
+      - MXFP8_QK=1: neither BF16 K nor BF16 V scratch is read -> 'none' (reclaims ~2.03 GiB @ 512K ctx)
+      - MXFP8_PV=1, MXFP8_QK=0: only BF16 K scratch is read -> 'k_only' (reclaims ~1.01 GiB @ 512K ctx)
+    Override via INKLING_KV12S_BF16_SCRATCH=auto|full|k_only|none.
+    """
+    raw = os.environ.get("INKLING_KV12S_BF16_SCRATCH", "auto").strip().lower()
+    if raw in ("full", "k_only", "none"):
+        return raw
+    min_q = _SCRATCH_MIN_TOKENS if scratch_min_tokens is None else int(scratch_min_tokens)
+    try:
+        from inkling_attn import ops as attn_ops
+        if attn_ops.use_direct_kv12s_mx(min_q):
+            return "none" if attn_ops.MXFP8_QK else "k_only"
+    except Exception:  # noqa: BLE001
+        pass
+    return "full"
+
+
+def _prefix_scratch_bytes(max_pages, heads, *, mode="full", include_mx=False):
+    from .storage import DIM, PAGE
+
+    planes = 0 if mode == "none" else (1 if mode == "k_only" else 2)
+    total = planes * max(0, max_pages) * PAGE * heads * DIM * 2
+    if include_mx and max_pages > 0:
+        try:
+            from inkling_attn import ops as attn_ops
+            if attn_ops.MXFP8_PV:
+                per_page = PAGE * heads * DIM + (PAGE // 32) * heads * DIM
+                if attn_ops.MXFP8_QK:
+                    per_page += PAGE * heads * DIM + (PAGE // 64) * heads * 64 * 4
+                total += max_pages * per_page
+        except Exception:  # noqa: BLE001
+            pass
+    return total
 # Eager-only BF16 gather for FA4 calls the packed readers don't cover. The full
 # extent costs ~10 GiB; without it such a call gathers into temporaries.
 _FA4_WORKSPACE = os.environ.get("INKLING_KV12S_FA4_WORKSPACE", "0").strip().lower() not in ("", "0", "off", "false", "no")
@@ -272,8 +311,10 @@ def _register_plan(module, overflow_heads, draft_overflow_heads):
                        for h, overflow in zip(self.lane_heads(), self.lane_overflow_heads()))
 
         def workspace_bytes(self):
-            # attention.PrefixScratch: BF16 K and V of _scratch_pages() pages.
-            scratch = 2 * max(0, _scratch_pages()) * PAGE * max(self.lane_heads()) * DIM * 2
+            smode = _bf16_scratch_mode()
+            scratch = _prefix_scratch_bytes(
+                max(0, _scratch_pages()), max(self.lane_heads()), mode=smode, include_mx=(smode != "full")
+            )
             return workspace_bytes(max(self.lane_heads())) + scratch
 
         def gather_bytes(self, chain_bytes):
@@ -509,9 +550,10 @@ def _register_build(module):
             if scratch_pages > 0 and not _PREFIX_SCRATCH:
                 from .attention import PrefixScratch
 
-                _PREFIX_SCRATCH.append(PrefixScratch(scratch_pages, max(heads), arena.raw.device))
-                LOG.info("inkling_kv12s: prefill BF16 prefix scratch %d pages (%.2f GiB)", scratch_pages,
-                         2 * scratch_pages * PAGE * max(heads) * DIM * 2 / 2**30)
+                smode = PrefixScratch.serving_mode()
+                _PREFIX_SCRATCH.append(PrefixScratch(scratch_pages, max(heads), arena.raw.device, mode=smode))
+                LOG.info("inkling_kv12s: prefill prefix scratch %d pages (bf16_mode=%s, %.2f GiB)", scratch_pages,
+                         smode, PrefixScratch.nbytes(scratch_pages, max(heads), mode=smode) / 2**30)
             layers = []
             offset = 0
             overflows = spec.lane_overflow_heads()

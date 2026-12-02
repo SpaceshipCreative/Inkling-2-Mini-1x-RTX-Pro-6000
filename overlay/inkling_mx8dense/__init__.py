@@ -2,18 +2,27 @@
 
 On RTX PRO 6000 Blackwell (sm_120), FlashInfer's b12x MXFP8 block-scaled GEMM
 (UE8M0 per-32 block scales) runs ~1.22x-1.36x faster than cuBLAS BF16 (including
-dynamic activation quantization) at prefill batch sizes (M >= 2048) while using
-less energy per FLOP under a 280 W Max-Q cap.
+dynamic activation quantization) at prefill batch sizes while using less energy
+per FLOP under a 280 W Max-Q cap.
+
+Weight layout deduplication:
+  When q/k/v split sizes are multiples of 128 (Inkling-2-Mini: q=3072, k=1024,
+  v=1024, rest=3480->3584), qkvr is packed once as a single 128-row-aligned
+  buffer [q | rest_pad | k | v] (8704 rows). Because b12x's 128x4 swizzled
+  scales are tile-independent per 128 rows, both single-source (full) and
+  3-source ([q|rest], k, v) GEMMs slice the exact same MXFP8 buffer zero-copy,
+  reclaiming ~491 MB VRAM across 24 layers with identical quantized bytes.
 
 Below the SM120 crossover thresholds (decode, verify, and small prefills), calls
 fall straight through to the existing BF16 / inkling_prefill / inkling_pico12
 paths with zero overhead.
 
 Env:
-  INKLING_MX8DENSE            comma list: qkvr, oproj, all (unset/0 = off)
-  INKLING_MX8DENSE_MIN_SPLIT  min M for 3-source qkvr (default 2304)
-  INKLING_MX8DENSE_MIN_SINGLE min M for single-source qkvr (default 1792)
-  INKLING_MX8DENSE_MIN_OPROJ  min M for wo_ud o_proj (default 2048)
+  INKLING_MX8DENSE               comma list: qkvr, oproj, all (unset/0 = off)
+  INKLING_MX8DENSE_MIN_SPLIT     min M for full 3-source MXFP8 qkvr (default 2304)
+  INKLING_MX8DENSE_MIN_SPLIT_QR  min M for hybrid 3-source ([q|rest] MXFP8 + k/v BF16 cuBLAS; default = MIN_SPLIT)
+  INKLING_MX8DENSE_MIN_SINGLE    min M for single-source qkvr (default 1792)
+  INKLING_MX8DENSE_MIN_OPROJ     min M for wo_ud o_proj (default 2048)
 """
 
 from __future__ import annotations
@@ -44,19 +53,34 @@ def _parse_parts(raw: str) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _pad_rows_32(w):
+def _pad_rows(w, align: int = 32):
     import torch
 
     n = w.shape[0]
-    rem = n % 32
+    rem = n % align
     if rem == 0:
         return w.contiguous(), n
-    pad = 32 - rem
+    pad = align - rem
     return torch.cat([w, torch.zeros((pad, w.shape[1]), dtype=w.dtype, device=w.device)], dim=0), n
 
 
+def _slice_swizzled_sf(sf, row0: int, row1: int, total_rows: int, scale_k: int):
+    """Zero-copy row-tile slice into a 128x4 swizzled UE8M0 scale buffer (1D or 2D)."""
+    if row0 % 128 != 0 or row1 % 128 != 0 or total_rows % 128 != 0:
+        return None
+    if sf.ndim == 1 and sf.numel() == total_rows * scale_k:
+        return sf[row0 * scale_k : row1 * scale_k]
+    if sf.ndim == 2 and sf.shape == (total_rows, scale_k):
+        return sf[row0:row1]
+    return None
+
+
 def _pack_qkvr(layer, split_sizes):
-    """Pre-quantize qkvr weight into b12x MXFP8 slices (cached on module outside graph capture)."""
+    """Pre-quantize qkvr weight into b12x MXFP8 slices (cached on module outside graph capture).
+
+    Uses a single deduplicated 128-row-aligned buffer [q | rest_pad | k | v] whenever
+    q/k/v are multiples of 128 and sf matches 128x4 tile layout, saving ~491 MB across 24 layers.
+    """
     import torch
     from flashinfer import mxfp8_quantize
 
@@ -69,17 +93,44 @@ def _pack_qkvr(layer, split_sizes):
         return None
     rest_lo = q_sz + k_sz + v_sz
     rest_sz = n_total - rest_lo
+    scale_k = w.shape[1] // 32
 
-    # Single-source full weight (padded to multiple of 32 rows)
-    w_full_p, _ = _pad_rows_32(w)
+    if q_sz % 128 == 0 and k_sz % 128 == 0 and v_sz % 128 == 0:
+        w_qr_p, _ = _pad_rows(torch.cat([w[:q_sz], w[rest_lo:]], dim=0), align=128)
+        qr_pad = w_qr_p.shape[0]
+        w_unified = torch.cat([w_qr_p, w[q_sz : q_sz + k_sz], w[q_sz + k_sz : rest_lo]], dim=0).contiguous()
+        total_pad = w_unified.shape[0]
+        uni_q, uni_sf = mxfp8_quantize(w_unified, is_sf_swizzled_layout=True)
+        qr_sf = _slice_swizzled_sf(uni_sf, 0, qr_pad, total_pad, scale_k)
+        k_sf = _slice_swizzled_sf(uni_sf, qr_pad, qr_pad + k_sz, total_pad, scale_k)
+        v_sf = _slice_swizzled_sf(uni_sf, qr_pad + k_sz, total_pad, total_pad, scale_k)
+        if qr_sf is not None and k_sf is not None and v_sf is not None:
+            STATE["packed_qkvr"] += 1
+            return {
+                "ver": w._version,
+                "ptr": w.data_ptr(),
+                "q_sz": q_sz,
+                "k_sz": k_sz,
+                "v_sz": v_sz,
+                "rest_lo": rest_lo,
+                "rest_sz": rest_sz,
+                "n_total": n_total,
+                "unified": True,
+                "qr_pad": qr_pad,
+                "full": (uni_q, uni_sf),
+                "qr": (uni_q[:qr_pad], qr_sf),
+                "k": (uni_q[qr_pad : qr_pad + k_sz], k_sf),
+                "v": (uni_q[qr_pad + k_sz : total_pad], v_sf),
+            }
+
+    # Fallback: separate full + split packs for non-128-aligned shapes
+    w_full_p, _ = _pad_rows(w, align=32)
     full_q, full_sf = mxfp8_quantize(w_full_p, is_sf_swizzled_layout=True)
-
-    # 3-source split weights: stack [q; rest] into one GEMM for xq, plus separate k and v
-    w_qr_p, _ = _pad_rows_32(torch.cat([w[:q_sz], w[rest_lo:]], dim=0))
+    w_qr_p, _ = _pad_rows(torch.cat([w[:q_sz], w[rest_lo:]], dim=0), align=32)
     qr_q, qr_sf = mxfp8_quantize(w_qr_p, is_sf_swizzled_layout=True)
-    w_k_p, _ = _pad_rows_32(w[q_sz : q_sz + k_sz])
+    w_k_p, _ = _pad_rows(w[q_sz : q_sz + k_sz], align=32)
     k_q, k_sf = mxfp8_quantize(w_k_p, is_sf_swizzled_layout=True)
-    w_v_p, _ = _pad_rows_32(w[q_sz + k_sz : rest_lo])
+    w_v_p, _ = _pad_rows(w[q_sz + k_sz : rest_lo], align=32)
     v_q, v_sf = mxfp8_quantize(w_v_p, is_sf_swizzled_layout=True)
 
     STATE["packed_qkvr"] += 1
@@ -89,8 +140,11 @@ def _pack_qkvr(layer, split_sizes):
         "q_sz": q_sz,
         "k_sz": k_sz,
         "v_sz": v_sz,
+        "rest_lo": rest_lo,
         "rest_sz": rest_sz,
         "n_total": n_total,
+        "unified": False,
+        "qr_pad": 0,
         "full": (full_q, full_sf),
         "qr": (qr_q, qr_sf),
         "k": (k_q, k_sf),
@@ -105,7 +159,7 @@ def _pack_oproj(layer):
     w = layer.weight
     if w.ndim != 2 or w.dtype != torch.bfloat16 or not w.is_cuda or w.shape[1] % 128 != 0:
         return None
-    w_p, orig_n = _pad_rows_32(w)
+    w_p, orig_n = _pad_rows(w, align=32)
     wq, wsf = mxfp8_quantize(w_p, is_sf_swizzled_layout=True)
     STATE["packed_oproj"] += 1
     return {"ver": w._version, "ptr": w.data_ptr(), "orig_n": orig_n, "q": wq, "sf": wsf}
@@ -123,6 +177,7 @@ def _patch_attn(attn_mod, parts, cfg):
         prev = cls._project_sources
         if getattr(prev, MARK_QKVR, None) is None:
             min_split = cfg["min_split"]
+            min_split_qr = cfg["min_split_qr"]
             min_single = cfg["min_single"]
 
             def _project_sources_mx8(self, sources):
@@ -130,7 +185,7 @@ def _patch_attn(attn_mod, parts, cfg):
                 m = q_src.shape[0]
                 n_distinct = len({id(q_src), id(k_src), id(v_src)})
                 if n_distinct == 3:
-                    if m < min_split:
+                    if m < min_split_qr:
                         return prev(self, sources)
                 elif n_distinct == 1:
                     if m < min_single:
@@ -158,30 +213,48 @@ def _patch_attn(attn_mod, parts, cfg):
                         return prev(self, sources)
                     self.__dict__["_inkling_mx8_qkvr"] = pack
 
+                q_sz = pack["q_sz"]
+                k_sz = pack["k_sz"]
+                v_sz = pack["v_sz"]
+                rest_sz = pack["rest_sz"]
+
                 if n_distinct == 1:
                     aq, asf = mxfp8_quantize(q_src.contiguous(), is_sf_swizzled_layout=True)
                     wq, wsf = pack["full"]
                     proj = mm_mxfp8(aq, wq.t(), asf, wsf, out_dtype=torch.bfloat16, backend="b12x")
+                    if pack["unified"]:
+                        qr_pad = pack["qr_pad"]
+                        q_out = proj[:, :q_sz]
+                        r_out, gate_out, sinks_out = proj[:, q_sz : q_sz + rest_sz].split(
+                            self.split_sizes[3:], dim=-1
+                        )[:3]
+                        k_out = proj[:, qr_pad : qr_pad + k_sz]
+                        v_out = proj[:, qr_pad + k_sz : qr_pad + k_sz + v_sz]
+                        return q_out, k_out, v_out, r_out, gate_out, sinks_out
                     if proj.shape[1] != pack["n_total"]:
                         proj = proj[:, : pack["n_total"]]
                     return proj.split(self.split_sizes, dim=-1)[:6]
 
-                # 3 distinct sources: 3 b12x MXFP8 GEMMs ([q|rest], k, v)
+                # 3 distinct sources: [q|rest] on b12x MXFP8; k/v on b12x (>= min_split) or BF16 cuBLAS (hybrid)
                 aq, asfq = mxfp8_quantize(q_src.contiguous(), is_sf_swizzled_layout=True)
-                ak, asfk = mxfp8_quantize(k_src.contiguous(), is_sf_swizzled_layout=True)
-                av, asfv = mxfp8_quantize(v_src.contiguous(), is_sf_swizzled_layout=True)
                 wqr_q, wqr_sf = pack["qr"]
-                wk_q, wk_sf = pack["k"]
-                wv_q, wv_sf = pack["v"]
                 oqr = mm_mxfp8(aq, wqr_q.t(), asfq, wqr_sf, out_dtype=torch.bfloat16, backend="b12x")
-                ok = mm_mxfp8(ak, wk_q.t(), asfk, wk_sf, out_dtype=torch.bfloat16, backend="b12x")
-                ov = mm_mxfp8(av, wv_q.t(), asfv, wv_sf, out_dtype=torch.bfloat16, backend="b12x")
-                q_sz = pack["q_sz"]
+                if m >= min_split:
+                    ak, asfk = mxfp8_quantize(k_src.contiguous(), is_sf_swizzled_layout=True)
+                    av, asfv = mxfp8_quantize(v_src.contiguous(), is_sf_swizzled_layout=True)
+                    wk_q, wk_sf = pack["k"]
+                    wv_q, wv_sf = pack["v"]
+                    ok = mm_mxfp8(ak, wk_q.t(), asfk, wk_sf, out_dtype=torch.bfloat16, backend="b12x")
+                    ov = mm_mxfp8(av, wv_q.t(), asfv, wv_sf, out_dtype=torch.bfloat16, backend="b12x")
+                    k_out = ok[:, :k_sz] if ok.shape[1] != k_sz else ok
+                    v_out = ov[:, :v_sz] if ov.shape[1] != v_sz else ov
+                else:
+                    rest_lo = pack["rest_lo"]
+                    k_out = torch.nn.functional.linear(k_src, w[q_sz : q_sz + k_sz])
+                    v_out = torch.nn.functional.linear(v_src, w[q_sz + k_sz : rest_lo])
                 q_out = oqr[:, :q_sz]
-                rest = oqr[:, q_sz : q_sz + pack["rest_sz"]]
+                rest = oqr[:, q_sz : q_sz + rest_sz]
                 r_out, gate_out, sinks_out = rest.split(self.split_sizes[3:], dim=-1)[:3]
-                k_out = ok[:, : pack["k_sz"]] if ok.shape[1] != pack["k_sz"] else ok
-                v_out = ov[:, : pack["v_sz"]] if ov.shape[1] != pack["v_sz"] else ov
                 return q_out, k_out, v_out, r_out, gate_out, sinks_out
 
             _project_sources_mx8.__wrapped__ = prev
@@ -263,6 +336,7 @@ def _hook_weight_pack(parts):
 
                     if not torch.cuda.is_available():
                         return res
+                    unified = 0
                     for m in self.modules():
                         if type(m).__name__ == "Inkling2Attention":
                             if "qkvr" in parts and hasattr(m, "qkvr") and m.qkvr.weight.is_cuda:
@@ -270,12 +344,17 @@ def _hook_weight_pack(parts):
                                     p = _pack_qkvr(m.qkvr, list(m.split_sizes))
                                     if p is not None:
                                         m.__dict__["_inkling_mx8_qkvr"] = p
+                                        if p.get("unified"):
+                                            unified += 1
                             if "oproj" in parts and hasattr(m, "wo_ud") and m.wo_ud.weight.is_cuda:
                                 if "_inkling_mx8_oproj" not in m.wo_ud.__dict__:
                                     p = _pack_oproj(m.wo_ud)
                                     if p is not None:
                                         m.wo_ud.__dict__["_inkling_mx8_oproj"] = p
-                    _log(f"packed weights at load: qkvr={STATE['packed_qkvr']} oproj={STATE['packed_oproj']}")
+                    _log(
+                        f"packed weights at load: qkvr={STATE['packed_qkvr']} (unified_dedup={unified}) "
+                        f"oproj={STATE['packed_oproj']}"
+                    )
                     return res
 
                 _load_and_pack._inkling_mx8_load = True
@@ -292,8 +371,12 @@ def install() -> bool:
     parts = _parse_parts(os.environ.get("INKLING_MX8DENSE", ""))
     if not parts:
         return False
+    min_split = int(os.environ.get("INKLING_MX8DENSE_MIN_SPLIT", "2304") or 2304)
+    min_split_qr = int(os.environ.get("INKLING_MX8DENSE_MIN_SPLIT_QR", "") or min_split)
+    min_split_qr = min(min_split_qr, min_split)
     cfg = {
-        "min_split": int(os.environ.get("INKLING_MX8DENSE_MIN_SPLIT", "2304") or 2304),
+        "min_split": min_split,
+        "min_split_qr": min_split_qr,
         "min_single": int(os.environ.get("INKLING_MX8DENSE_MIN_SINGLE", "1792") or 1792),
         "min_oproj": int(os.environ.get("INKLING_MX8DENSE_MIN_OPROJ", "2048") or 2048),
     }
@@ -308,6 +391,7 @@ def install() -> bool:
     STATE["parts"] = parts
     _log(
         f"enabled {','.join(parts)} "
-        f"(min_split={cfg['min_split']}, min_single={cfg['min_single']}, min_oproj={cfg['min_oproj']})"
+        f"(min_split={cfg['min_split']}, min_split_qr={cfg['min_split_qr']}, "
+        f"min_single={cfg['min_single']}, min_oproj={cfg['min_oproj']})"
     )
     return True
