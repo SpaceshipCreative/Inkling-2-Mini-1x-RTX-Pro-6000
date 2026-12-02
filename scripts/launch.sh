@@ -65,8 +65,11 @@ INKLING_MOEFUSE_W2_MODE="${INKLING_MOEFUSE_W2_MODE:-auto}"  # auto (swap64<=2048
 INKLING_MOEFUSE_W13="${INKLING_MOEFUSE_W13:-0}"    # ruled out on SM120 (-10..-35% vs TMA w13 + fast_swiglu_quant_1152); keep 0
 INKLING_PICO12_WK="${INKLING_PICO12_WK:-16}"       # 16=verified fastest on 188 SMs (2.55ms vs wk8 2.75ms vs wk4 3.10ms)
 INKLING_PICO12_WO_MT="${INKLING_PICO12_WO_MT:-2}"  # 2=default (1 wave of 144 CTAs beats mt=1 at M=16 on 188 SMs), 1=force mt=1
+INKLING_PICO12_QKVR_MT2="${INKLING_PICO12_QKVR_MT2:-1}"  # 1=allow mt=2 on qkvr N=8600 (538 CTAs vs 1075; bit-identical tail guard), 0=mt=1
 INKLING_PICO12_STACK1_KV_MT="${INKLING_PICO12_STACK1_KV_MT:-2}"  # 2=verified bit-identical win on SM120 (-2.0us @ M=8, -4.1us @ M=16)
 INKLING_PICO12_STACK1_FUSE="${INKLING_PICO12_STACK1_FUSE:-0}"    # ruled out on SM120 (35.4us vs 32.8us unfused kv_mt=2 at M=8); keep 0
+INKLING_CTRLFUSE="${INKLING_CTRLFUSE:-1}"          # 1=single-launch SM120 small-M fused loop controller (M<=64; replaces norm+down+mix)
+INKLING_SCODES_FUSE_ARGS="${INKLING_SCODES_FUSE_ARGS:-1}"  # 1=fuse w13/w2 scodes_group_gemm_args into NVFP4 quant kernels (cuts 88 launches/step)
 INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-qkvr=4,wo=8,head=1}" # SM120-calibrated (+6.0% c4: 710.5 vs 670.4 tok/s; fixes 188-SM s11 wo oversplit)
 INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"           # default qkvr=96,wo=32,head=256 (keeping wo=32 beats fallback at c4)
 INKLING_DFLASH_PCOPY_MIN_CTX="${INKLING_DFLASH_PCOPY_MIN_CTX:-8192}"  # minimum prompt tokens before prompt-copy drafts activate
@@ -185,10 +188,12 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_PFUSE_HOIST=1 \
   -e INKLING_PFUSE_STAGES1=2 \
   -e INKLING_PFUSE_MLP_BM1=16 \
+  -e INKLING_CTRLFUSE="$INKLING_CTRLFUSE" \
   -e INKLING_PROLOGUE=1 \
   -e INKLING_PICO12=dense,lmhead,stack1 \
   -e INKLING_PICO12_WK="$INKLING_PICO12_WK" \
   -e INKLING_PICO12_WO_MT="$INKLING_PICO12_WO_MT" \
+  -e INKLING_PICO12_QKVR_MT2="$INKLING_PICO12_QKVR_MT2" \
   -e INKLING_PICO12_STACK1_KV_MT="$INKLING_PICO12_STACK1_KV_MT" \
   -e INKLING_PICO12_STACK1_FUSE="$INKLING_PICO12_STACK1_FUSE" \
   -e INKLING_WIDE=dense,lmhead \
@@ -200,6 +205,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_MOE2_MXFP8="$INKLING_MOE2_MXFP8" \
   -e INKLING_SCODES=1 \
   -e INKLING_SCODES_MAX_TOKENS=768 \
+  -e INKLING_SCODES_FUSE_ARGS="$INKLING_SCODES_FUSE_ARGS" \
   -e INKLING_DFLASH_BYTES=mx8,mx8w,hot8 \
   -e INKLING_DFLASH_HOT_N="$INKLING_DFLASH_HOT_N" \
   -e INKLING_DFLASH_CTX8="$DFLASH_CTX8" \

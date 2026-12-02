@@ -129,7 +129,14 @@ class Settings(unittest.TestCase):
             self.assertTrue(callable(getattr(patches, name)))
 
     def test_pure_helpers(self):
-        self.assertEqual(ops.choose_mt(8600), 1)
+        prev_mt2 = ops.SET.qkvr_mt2
+        try:
+            ops.SET.qkvr_mt2 = True
+            self.assertEqual(ops.choose_mt(8600), 2)
+            ops.SET.qkvr_mt2 = False
+            self.assertEqual(ops.choose_mt(8600), 1)
+        finally:
+            ops.SET.qkvr_mt2 = prev_mt2
         self.assertEqual(ops.choose_mt(2304), 2)
         self.assertEqual(ops.choose_mt(201024), 2)
         self.assertIsNone(ops.shape_reason(8600, 2304, 16))

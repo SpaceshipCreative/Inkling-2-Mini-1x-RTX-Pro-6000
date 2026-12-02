@@ -102,7 +102,7 @@ void check_call(const torch::Tensor& x, const torch::Tensor& w, int64_t N, int64
   TORCH_CHECK(out.size(0) == x.size(0) && out.size(1) == N && out.stride(1) == 1 &&
                   (out.size(0) == 1 || out.stride(0) == N),
               "pico12: out must be [M, N] with rows of N contiguous values");
-  TORCH_CHECK((mt == 1 || mt == 2) && N % (8 * mt) == 0, "pico12: N=", N, " mt=", mt);
+  TORCH_CHECK((mt == 1 || mt == 2) && N % 8 == 0, "pico12: N=", N, " mt=", mt);
   TORCH_CHECK(K % 32 == 0 && wk >= 1 && wk <= 16 && wk <= K / 32, "pico12: K=", K, " wk=", wk);
 }
 

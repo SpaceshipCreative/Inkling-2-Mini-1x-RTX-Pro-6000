@@ -31,10 +31,11 @@ import importlib.util
 import os
 import sys
 
-STATE = {"installed": False, "encoded": [], "checked": {}, "calls": 0, "stock_calls": 0}
+STATE = {"installed": False, "encoded": [], "checked": {}, "calls": 0, "stock_calls": 0, "fused_args_calls": 0}
 SWAP_OVERRIDE_MAX_TOKENS = 3072
 SWAP_OVERRIDE_TILE = (32, 256)
 MAX_TOKENS = int(os.environ.get("INKLING_SCODES_MAX_TOKENS", "0") or 0)
+FUSE_ARGS = os.environ.get("INKLING_SCODES_FUSE_ARGS", "1").strip().lower() not in ("", "0", "off", "none", "false", "no")
 CHECKS_PER_CONFIG = 3  # eager self-checks per (n, k, tile) before the config counts as checked
 MARK = "_inkling_scodes_wrapped"
 ATTR = "_inkling_scodes"
@@ -179,6 +180,116 @@ def _wrap_moe(module):
         setattr(f, MARK, True)
     cls.swizzle_nvfp4_scales = swizzle_nvfp4_scales
     cls._load_shard = _load_shard
+
+    # Optional fused quant+args path for decode/verify (eliminates 88 1-CTA scodes_group_gemm_args launches/step).
+    orig_fwd = getattr(cls, "_forward_sm120", None)
+    if FUSE_ARGS and callable(orig_fwd) and not getattr(orig_fwd, MARK, False):
+        experts_sm120 = getattr(module, "experts_sm120", None)
+        grouped_sm120 = getattr(module, "grouped_sm120", None)
+        check = _on(os.environ.get("INKLING_SCODES_CHECK", "1"))
+        from . import kernel
+
+        def _resolve_tile(weight, tokens):
+            _, wn, packed_width = weight.shape
+            stock_tactic = grouped_sm120._tiles(tokens=tokens, width=packed_width * 2)
+            swap_ab, tile_n, tile_k = stock_tactic
+            if not swap_ab and tokens <= SWAP_OVERRIDE_MAX_TOKENS:
+                tile_n, tile_k = SWAP_OVERRIDE_TILE
+            elif not swap_ab:
+                return None
+            if (tile_n, tile_k) not in kernel.TILES:
+                return None
+            return stock_tactic, tile_n, tile_k, wn, packed_width * 2
+
+        def _forward_sm120_fused_args(self, x, weights, ids, combine):
+            import torch
+
+            tokens, top_k = ids.shape
+            if (
+                not combine
+                or self._routed_kernels != torch.uint8
+                or tokens <= 0
+                or (MAX_TOKENS > 0 and tokens > MAX_TOKENS)
+                or x.dtype != torch.bfloat16
+                or not x.is_cuda
+                or torch.compiler.is_compiling()
+                or grouped_sm120 is None
+                or experts_sm120 is None
+            ):
+                return orig_fwd(self, x, weights, ids, combine)
+            c13 = getattr(self.w13_scale, ATTR, None)
+            c2 = getattr(self.w2_scale, ATTR, None)
+            if c13 is None or c2 is None:
+                return orig_fwd(self, x, weights, ids, combine)
+            codes13, bases13, stride13, n13, k13 = c13
+            codes2, bases2, stride2, n2, k2 = c2
+            if (n13, k13) != (2304, 2304) or (n2, k2) != (2304, 1152) or self.w13_weight.shape[0] > 128:
+                return orig_fwd(self, x, weights, ids, combine)
+            t13 = _resolve_tile(self.w13_weight, tokens)
+            t2 = _resolve_tile(self.w2_weight, tokens)
+            if t13 is None or t2 is None:
+                return orig_fwd(self, x, weights, ids, combine)
+            st13, tn13, tk13, wn13, wk13 = t13
+            st2, tn2, tk2, wn2, wk2 = t2
+            if (wn13, wk13) != (n13, k13) or (wn2, wk2) != (n2, k2):
+                return orig_fwd(self, x, weights, ids, combine)
+
+            # Respect eager self-check: fall back to orig_fwd until both w13 & w2 tiles are qualified.
+            if check:
+                k13_key = (n13, k13, tuple(st13), (tn13, tk13))
+                k2_key = (n2, k2, tuple(st2), (tn2, tk2))
+                d13 = STATE["checked"].get(k13_key, 0)
+                d2 = STATE["checked"].get(k2_key, 0)
+                if d13 < CHECKS_PER_CONFIG or d2 < CHECKS_PER_CONFIG:
+                    if not torch.cuda.is_current_stream_capturing() or d13 == 0 or d2 == 0:
+                        return orig_fwd(self, x, weights, ids, combine)
+
+            src2dst, dst2src, gammas, offsets = self._sm120_route(ids, weights)
+            rows = dst2src.numel()
+            if rows == 0:
+                return orig_fwd(self, x, weights, ids, combine)
+            xc = x.contiguous()
+
+            # w13: fuse routed_quant_2304 + w13 args for T < 256 (leave T >= 256 to prefill.quant_once)
+            gate_up = torch.empty((rows, n13), dtype=torch.bfloat16, device=xc.device)
+            if tokens < 256:
+                values, scales, amax = kernel.routed_quant_2304_with_args(
+                    torch, xc, dst2src, top_k, offsets, self.w13_weight, self.w13_scale, gate_up
+                )
+                kernel.grouped_gemm(
+                    torch, values, scales, self.w13_weight, self.w13_scale, offsets,
+                    codes13, bases13, stride13, tn13, tk13, gate_up, skip_prep_args=True,
+                )
+            else:
+                values, scales, amax = experts_sm120.nvfp4_routed_quantize(
+                    x=xc, dst2src=dst2src, top_k=top_k, offsets=offsets
+                )
+                kernel.grouped_gemm(
+                    torch, values, scales, self.w13_weight, self.w13_scale, offsets,
+                    codes13, bases13, stride13, tn13, tk13, gate_up, skip_prep_args=False,
+                )
+
+            # w2: fuse exact swiglu_quant_1152 + w2 args
+            down = torch.empty((rows, n2), dtype=torch.bfloat16, device=xc.device)
+            v2, sf2, amax2 = kernel.swiglu_quant_1152_with_args(
+                torch, gate_up, amax, self.w13_amax, self.w13_outer_scale_denominator, gammas, offsets,
+                self.gate_cap, self.up_cap, self.w2_weight, self.w2_scale, down,
+            )
+            kernel.grouped_gemm(
+                torch, v2, sf2, self.w2_weight, self.w2_scale, offsets,
+                codes2, bases2, stride2, tn2, tk2, down, skip_prep_args=True,
+            )
+            STATE["calls"] += 2
+            STATE["fused_args_calls"] += 1
+            out = module.routed_partial(
+                down, offsets, src2dst, top_k,
+                nvfp4_scales=(amax2, self.w2_amax, self.w2_outer_scale_denominator),
+            )
+            return out.to(x.dtype) if out.dtype != x.dtype else out
+
+        _forward_sm120_fused_args.__wrapped__ = orig_fwd
+        setattr(_forward_sm120_fused_args, MARK, True)
+        cls._forward_sm120 = _forward_sm120_fused_args
 
 
 def _wrap_gemm(module):

@@ -12,6 +12,7 @@ WORKSPACE_BYTES = 8 << 20
 _lock = threading.Lock()
 _module = None
 _workspaces = {}
+_sm_counts = {}
 
 
 def sources():
@@ -66,10 +67,68 @@ def _workspace(torch, device):
 def prepare(torch, device):
     """Allocate the current stream's workspace outside graph capture (called at weight-load time)."""
     _workspace(torch, device)
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    if idx not in _sm_counts:
+        _sm_counts[idx] = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+
+
+def _sm_count(torch, device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    sm = _sm_counts.get(idx)
+    if sm is None:
+        sm = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _sm_counts[idx] = sm
+    return sm
+
+
+def routed_quant_2304_with_args(torch, x, dst2src, top_k, offsets, weight, weight_scales, gemm_out):
+    """Quantize x[dst2src/top_k, 2304] -> NVFP4 AND populate w13 CUTLASS arg workspace in 1 PDL launch."""
+    dev = x.device
+    rows = dst2src.numel()
+    experts = offsets.numel() - 1
+    n = 2304
+    scale_k = 144  # (2304 + 63) // 64 * 4
+    padded_rows = ((rows + experts * 127) // 128 + 1) * 128
+    values = torch.empty((rows, n // 2), dtype=torch.uint8, device=dev)
+    scales = torch.empty((padded_rows, scale_k), dtype=torch.uint8, device=dev)
+    amax = torch.empty(rows, dtype=torch.float32, device=dev)
+    int_ws, _ = _workspace(torch, dev)
+    blocks = max(1, min(rows, _sm_count(torch, dev) * 4))
+    gemm_n = weight.shape[1]
+    gemm_k = weight.shape[2] * 2
+    module().scodes_routed_quant_2304_with_args(
+        int_ws, x, dst2src, int(top_k), offsets, values, scales, amax,
+        weight, weight_scales.view(torch.uint8), gemm_out, int(gemm_n), int(gemm_k), int(blocks),
+    )
+    return values, scales, amax
+
+
+def swiglu_quant_1152_with_args(torch, gate_up, act_amax, w_amax, w_denom, gammas, offsets,
+                                gate_cap, up_cap, weight, weight_scales, gemm_out):
+    """Exact SwiGLU + NVFP4 quant (1152) AND populate w2 CUTLASS arg workspace in 1 PDL launch."""
+    dev = gate_up.device
+    rows = gate_up.shape[0]
+    experts = offsets.numel() - 1
+    n = 1152
+    scale_k = 72  # (1152 + 63) // 64 * 4
+    padded_rows = ((rows + experts * 127) // 128 + 1) * 128
+    values = torch.empty((rows, n // 2), dtype=torch.uint8, device=dev)
+    scales = torch.empty((padded_rows, scale_k), dtype=torch.uint8, device=dev)
+    amax = torch.empty(rows, dtype=torch.float32, device=dev)
+    int_ws, _ = _workspace(torch, dev)
+    blocks = max(1, min(rows, _sm_count(torch, dev) * 8))
+    gemm_n = weight.shape[1]
+    gemm_k = weight.shape[2] * 2
+    module().scodes_swiglu_quant_1152_with_args(
+        int_ws, gate_up, act_amax, w_amax, w_denom, gammas, offsets, float(gate_cap), float(up_cap),
+        values, scales, amax, weight, weight_scales.view(torch.uint8), gemm_out,
+        int(gemm_n), int(gemm_k), int(blocks),
+    )
+    return values, scales, amax
 
 
 def grouped_gemm(torch, values, scales, weight, weight_scales, offsets, codes, bases, expert_stride,
-                 tile_n, tile_k, out):
+                 tile_n, tile_k, out, skip_prep_args: bool = False):
     """out[rows, n] (BF16) = raw accumulators of the swap_ab grouped NVFP4 GEMM, weight scales from the codes.
 
     values [rows, k/2] u8, scales: activation scales as for FlashInfer, weight [E, n, k/2] u8, weight_scales: the
@@ -93,7 +152,8 @@ def grouped_gemm(torch, values, scales, weight, weight_scales, offsets, codes, b
             or weight_scales.numel() != experts * n * (k // 16) or weight_scales.data_ptr() % 16):
         raise ValueError("inkling_scodes: weight_scales must be the contiguous swizzled [E, n * k/16] scale bytes")
     int_ws, float_ws = _workspace(torch, dev)
-    module().scodes_group_gemm_nvfp4(
+    fn = module().scodes_group_gemm_nvfp4_prepped if skip_prep_args else module().scodes_group_gemm_nvfp4
+    fn(
         int_ws, float_ws, values, weight, scales, weight_scales.view(torch.uint8), out, offsets,
         codes, bases, n, k, tile_n, tile_k, expert_stride)
     return out

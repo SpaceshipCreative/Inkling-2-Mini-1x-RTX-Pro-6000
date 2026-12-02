@@ -81,7 +81,7 @@ void launch_range(const __nv_bfloat16* x, int M, const uint8_t* W, int N, int K,
                   int lo, int hi, bool inside, cudaStream_t st) {
   constexpr int rows_cta = 8 * MT;
   const int c_lo = lo / rows_cta, c_hi = hi / rows_cta;
-  const int grid = inside ? c_hi : N / rows_cta;
+  const int grid = inside ? c_hi : (N + rows_cta - 1) / rows_cta;
   const int rb = M > kLowRows ? kMaxRows : kLowRows;
   const size_t smem = (size_t)wk * rb * rows_cta * sizeof(float);  // launch16's (no NORM): <= 16 KB
   if (M > kLowRows)
@@ -142,7 +142,7 @@ void gemv_range(const torch::Tensor& x, const torch::Tensor& packed, int64_t N, 
   const int64_t rows_cta = 8 * mt;
   TORCH_CHECK(0 <= lo && lo < hi && hi <= N && lo % rows_cta == 0 && hi % rows_cta == 0,
               "pico12 range: [", lo, ", ", hi, ") not a range of whole ", rows_cta, "-row CTAs in [0, ", N, ")");
-  TORCH_CHECK(inside || N % rows_cta == 0, "pico12 range: outside a range needs N=", N, " a multiple of ", rows_cta);
+  TORCH_CHECK(inside || N % 8 == 0, "pico12 range: outside a range needs N=", N, " a multiple of 8");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto st = at::cuda::getCurrentCUDAStream();
   const auto* xp = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());

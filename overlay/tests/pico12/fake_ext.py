@@ -34,7 +34,7 @@ class FakeExt:
         assert 1 <= m <= 16, f"{m} rows"
         assert out.dim() == 2 and tuple(out.shape) == (m, n) and out.stride(1) == 1 and (m == 1 or out.stride(0) == n)
         assert out.dtype in (torch.float32, torch.bfloat16)
-        assert mt in (1, 2) and n % (8 * mt) == 0 and 1 <= wk <= 16 and wk <= k // 32
+        assert mt in (1, 2) and n % 8 == 0 and 1 <= wk <= 16 and wk <= k // 32
         w = self.weight_of(buf, n, k)
         out.copy_((x.float() @ w.float().T).to(out.dtype))
         self.calls.append(("gemv", m, n, k, out.dtype))

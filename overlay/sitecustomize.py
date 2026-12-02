@@ -42,6 +42,9 @@ try:
     if _on("INKLING_PFUSE_HOIST"):  # prefill loop-bank hoist over pfuse's loop_mix (FP32-order class; needs PFUSE)
         import inkling_phoist
         inkling_phoist.install()
+    if _on("INKLING_CTRLFUSE"):  # SM120 single-launch small-M fused loop controller (decode/verify, M <= 64)
+        import inkling_ctrlfuse
+        inkling_ctrlfuse.install()
     if _on("INKLING_WIDE"):  # after pico12 (reads its packs) and prefill: outermost _project_sources for 17..256 rows
         import inkling_wide
         inkling_wide.install()

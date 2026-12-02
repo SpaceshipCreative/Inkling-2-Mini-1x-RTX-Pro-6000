@@ -164,13 +164,15 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
       if (p + u < p1)
 #pragma unroll
         for (int i = 0; i < MT; ++i) {
-          if constexpr (FMT == kBF16X) {
-            const uint32_t h = __ldg(hrow[i] + p + u);
-            b[u][i] = ldg_bf16x(h, reinterpret_cast<const uint8_t*>(rawq + (uint64_t)h * 512),
-                                wrow[i] + (size_t)(p + u) * 256, srow[i] + (size_t)(p + u) * 128);
-          } else {
-            b[u][i] = ldg_stream128(wrow[i] + (p + u) * 512);
-            if (FMT == kWOA) s[u][i] = __ldg(srow[i] + 2 * (p + u));
+          if (i == 0 || n0 + 8 * i < N) {
+            if constexpr (FMT == kBF16X) {
+              const uint32_t h = __ldg(hrow[i] + p + u);
+              b[u][i] = ldg_bf16x(h, reinterpret_cast<const uint8_t*>(rawq + (uint64_t)h * 512),
+                                  wrow[i] + (size_t)(p + u) * 256, srow[i] + (size_t)(p + u) * 128);
+            } else {
+              b[u][i] = ldg_stream128(wrow[i] + (p + u) * 512);
+              if (FMT == kWOA) s[u][i] = __ldg(srow[i] + 2 * (p + u));
+            }
           }
         }
   };
@@ -178,8 +180,10 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
   // in place (the header read again rather than kept: 16 registers fewer)
   auto w16 = [&](uint4& b, int i, int p) -> const uint4& {
     if constexpr (FMT == kBF16X) {
-      const uint32_t h = __ldg(hrow[i] + p);
-      if ((int)h >= 0) b = bf16x_dec(b.x, b.y, b.z, h);
+      if (i == 0 || n0 + 8 * i < N) {
+        const uint32_t h = __ldg(hrow[i] + p);
+        if ((int)h >= 0) b = bf16x_dec(b.x, b.y, b.z, h);
+      }
     }
     return b;
   };
@@ -351,10 +355,12 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
   }
   for (int idx = threadIdx.x; idx < M * rows_cta; idx += blockDim.x) {
     const int m = idx / rows_cta, r = idx - m * rows_cta;
-    float v = 0.f;
-    for (int j = 0; j < wk; ++j) v += red[(j * RB + m) * rows_cta + r];
-    if (yf) yf[(size_t)m * N + n_cta + r] = v;
-    else yb[(size_t)m * N + n_cta + r] = __float2bfloat16_rn(v);
+    if (n_cta + r < N) {
+      float v = 0.f;
+      for (int j = 0; j < wk; ++j) v += red[(j * RB + m) * rows_cta + r];
+      if (yf) yf[(size_t)m * N + n_cta + r] = v;
+      else yb[(size_t)m * N + n_cta + r] = __float2bfloat16_rn(v);
+    }
   }
 }
 
@@ -691,7 +697,8 @@ template <int FMT, int MT, bool CC, bool NORM = false, int RB = kLowRows>
 void launch16(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows, float* yf,
               __nv_bfloat16* yb, uint8_t* q, uint8_t* qs, GemvCfg cfg, cudaStream_t st, const NormIn& nin = NormIn{}) {
   const int rows_cta = cfg.wn * 8 * MT;
-  if (N % rows_cta || (FMT == kWOA && group_rows % rows_cta)) die("gemv16: N=%d not a multiple of %d", N, rows_cta);
+  if (N % 8 || (FMT == kWOA && (N % rows_cta || group_rows % rows_cta)) || (q && N % rows_cta))
+    die("gemv16: N=%d not supported for rows_cta=%d", N, rows_cta);
   if (q && rows_cta % 32) die("gemv16: fused act_quant needs 32 rows per CTA (mt*wn = 4), got %d", rows_cta);
   size_t smem = (size_t)cfg.wk * RB * rows_cta * sizeof(float);
   if (NORM) {
@@ -704,8 +711,8 @@ void launch16(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S,
       attr = smem;
     }
   }
-  launch_pdl(gemv16_kernel<FMT, MT, CC, NORM, RB>(), dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl, x,
-             M, W, S, N, K, group_rows, yf, yb, q, qs, cfg.wn, cfg.wk, nin);
+  launch_pdl(gemv16_kernel<FMT, MT, CC, NORM, RB>(), dim3((N + rows_cta - 1) / rows_cta), dim3(32 * cfg.wn * cfg.wk),
+             smem, st, cfg.pdl, x, M, W, S, N, K, group_rows, yf, yb, q, qs, cfg.wn, cfg.wk, nin);
 }
 
 template <int FMT>
