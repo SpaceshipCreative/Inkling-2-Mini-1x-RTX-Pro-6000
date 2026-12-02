@@ -1,6 +1,7 @@
 """Packed loader for SGLang's split-KV Inkling relative-bias partials."""
 
 from functools import partial
+import os
 from typing import NamedTuple
 
 import torch
@@ -9,6 +10,22 @@ import triton.language as tl
 
 from inkling_kv12.ops import _finish_e, stock_config
 from .storage import CAP, CHUNK, DIM, EXP_LO, PAGE, STAGE_MASK, STAGE_SHIFT, validate_paged, validate_paged_geometry
+
+_SPLIT_MULT = int(os.environ.get("INKLING_KV12S_SPLIT_MULT", "2") or 2)
+_BLOCK_N_OVERRIDE = int(os.environ.get("INKLING_KV12S_BLOCK_N", "0") or 0)
+_MAX_SPLITS = int(os.environ.get("INKLING_KV12S_MAX_SPLITS", "64") or 64)
+
+
+def _select_config(batch, heads_k, qlen, span, sms):
+    if _SPLIT_MULT == 2 and _BLOCK_N_OVERRIDE == 0 and _MAX_SPLITS == 64:
+        return stock_config(batch, heads_k, qlen, span, sms)
+    max_splits = max(1, min(_SPLIT_MULT * sms // max(1, batch * heads_k), _MAX_SPLITS))
+    if _BLOCK_N_OVERRIDE in (32, 64, 128):
+        block_n = _BLOCK_N_OVERRIDE
+    else:
+        block_n = 128 if qlen == 1 and span >= 128 * max_splits else 32
+    splits = max(1, min(triton.cdiv(span, block_n), max_splits))
+    return splits, block_n
 
 _ESCAPE_CAP = tl.constexpr(CAP)
 _ESCAPE_CHUNK = tl.constexpr(CHUNK)
@@ -251,6 +268,134 @@ def _packed_partials(
     tl.store(OPartial + stat[:, None] * D + d[None, :], acc, head_mask[:, None])
 
 
+@triton.jit
+def _packed_inkernel_bias_partials(
+    Q,
+    SM, EX, ESC, OFF, Refs, Flags, Staging, Overflow,
+    PageTable,
+    SeqLens,
+    CuQ,
+    R,
+    Proj,
+    OPartial,
+    MPartial,
+    LPartial,
+    scale,
+    tokens,
+    SQ0: tl.constexpr,
+    SQ1: tl.constexpr,
+    STRIDE: tl.constexpr,
+    NPAGES: tl.constexpr,
+    SP: tl.constexpr,
+    PT_WIDTH: tl.constexpr,
+    NSTAGE: tl.constexpr,
+    NOVERFLOW: tl.constexpr,
+    SR0: tl.constexpr,
+    SR1: tl.constexpr,
+    HEADS_K: tl.constexpr,
+    QLEN: tl.constexpr,
+    GROUP: tl.constexpr,
+    ROWS: tl.constexpr,
+    D: tl.constexpr,
+    D_REL: tl.constexpr,
+    PAGE: tl.constexpr,
+    EXTENT: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    LOAD_N: tl.constexpr,
+    WB: tl.constexpr,
+    PDL: tl.constexpr,
+    RAGGED: tl.constexpr,
+):
+    if PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    b = tl.program_id(0) // HEADS_K
+    hk = tl.program_id(0) % HEADS_K
+    split = tl.program_id(1)
+    splits = tl.num_programs(1)
+    seqlen = tl.minimum(tl.maximum(tl.load(SeqLens + b), 0), PT_WIDTH * PAGE)
+    tiles = tl.cdiv(seqlen, BLOCK_N)
+    per_split = tl.cdiv(tiles, splits)
+    tile_lo = split * per_split
+    tile_hi = tl.minimum(tile_lo + per_split, tiles)
+
+    rows = tl.arange(0, ROWS)
+    row_base = 0
+    if QLEN * GROUP > ROWS:
+        row_base = tl.program_id(2) * ROWS
+        rows += row_base
+    if RAGGED:
+        start = tl.minimum(tl.maximum(tl.load(CuQ + b), 0), tokens)
+        end = tl.minimum(tl.maximum(tl.load(CuQ + b + 1), start), tokens)
+        length = tl.minimum(end - start, QLEN)
+    else:
+        start = b * QLEN
+        length = QLEN
+    head_mask = rows < length * GROUP
+    qi = rows // GROUP
+    qi_base = row_base // GROUP
+    local_qi = qi - qi_base
+    token = (start + qi).to(tl.int64)
+    qh = hk * GROUP + rows % GROUP
+    q_pos = seqlen - length + qi
+    d = tl.arange(0, D)
+    q = tl.load(
+        Q + token[:, None] * SQ0 + qh[:, None] * SQ1 + d[None, :],
+        head_mask[:, None],
+        other=0,
+    )
+    dr = tl.arange(0, D_REL)
+    r = tl.load(
+        R + token[:, None] * SR0 + qh[:, None] * SR1 + dr[None, :],
+        head_mask[:, None],
+        other=0,
+    )
+    wcol = tl.arange(0, WB)
+    cols = tl.arange(0, BLOCK_N)
+    gidx = local_qi[:, None] + (BLOCK_N - 1 - cols)[None, :]
+    gidx = tl.minimum(gidx, WB - 1)
+    m = tl.full((ROWS,), float("-inf"), tl.float32)
+    l = tl.zeros((ROWS,), tl.float32)
+    acc = tl.zeros((ROWS, D), tl.float32)
+    for tile in range(tile_lo, tile_hi):
+        key_start = tile * BLOCK_N
+        pos = key_start + cols
+        valid_rows = seqlen - key_start
+        valid = cols < valid_rows
+        col = key_start // PAGE
+        page = tl.load(PageTable + b.to(tl.int64) * SP + col, col < PT_WIDTH, other=0)
+        slot0 = key_start % PAGE
+        k = _load_tile(SM, EX, ESC, OFF, Refs, Flags, Staging, Overflow, page, hk, slot0,
+                       cols, d, valid_rows, 0, STRIDE, NPAGES, HEADS_K, PAGE, D, BLOCK_N, NSTAGE, NOVERFLOW, LOAD_N)
+        s = tl.dot(q, tl.trans(k)) * scale
+        dist = q_pos[:, None] - pos[None, :]
+        keep = valid[None, :] & (dist >= 0)
+        dbase = seqlen - length + qi_base - (key_start + BLOCK_N - 1)
+        if dbase < EXTENT:
+            dw = dbase + wcol
+            pw = tl.load(
+                Proj + dr[:, None] * EXTENT + dw[None, :],
+                ((dw >= 0) & (dw < EXTENT))[None, :],
+                other=0,
+            )
+            bw = tl.dot(r, pw).to(Proj.dtype.element_ty).to(tl.float32)
+            s = s + tl.gather(bw, gidx, axis=1)
+        s = tl.where(keep, s, float("-inf"))
+        m_new = tl.maximum(m, tl.max(s, 1))
+        m_ref = tl.where(m_new == float("-inf"), 0.0, m_new)
+        alpha = tl.exp2((m - m_ref) * 1.4426950408889634)
+        p = tl.exp2((s - m_ref[:, None]) * 1.4426950408889634)
+        l = l * alpha + tl.sum(p, 1)
+        v = _load_tile(SM, EX, ESC, OFF, Refs, Flags, Staging, Overflow, page, hk, slot0,
+                       cols, d, valid_rows, 1, STRIDE, NPAGES, HEADS_K, PAGE, D, BLOCK_N, NSTAGE, NOVERFLOW, LOAD_N)
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        m = m_new
+    stat = (split * tokens + token) * (HEADS_K * GROUP) + qh
+    tl.store(MPartial + stat, m, head_mask)
+    tl.store(LPartial + stat, l, head_mask)
+    tl.store(OPartial + stat[:, None] * D + d[None, :], acc, head_mask[:, None])
+
+
 def _planes(layer):
     return (*layer.planes, layer.stage, layer.overflow)
 
@@ -312,10 +457,75 @@ class PrefixScratch:
     def __init__(self, max_pages, heads, device):
         self.max_pages = max_pages
         self.buffer = torch.empty(2 * max_pages * PAGE * heads * DIM, dtype=torch.int16, device=device)
+        # Pre-allocate inkling_attn MXFP8 scratch outside CUDA graph capture when MXFP8 prefill is enabled.
+        try:
+            from inkling_attn import ops as attn_ops
+            if attn_ops.MXFP8_PV:
+                attn_ops._mx_scratch(device, max_pages, PAGE, heads, attn_ops.MXFP8_QK)
+        except Exception:  # noqa: BLE001
+            pass
 
     @staticmethod
     def nbytes(max_pages, heads):
         return 2 * max_pages * PAGE * heads * DIM * 2
+
+    def gather_meta_eager(self, layer, q, page_table, seq_k, cu_q):
+        """Remap active pages into scratch slots without decoding K/V to BF16 (for direct kv12s -> MXFP8)."""
+        lengths, _ = validate_paged(q, layer, page_table, seq_k, cu_q)
+        width = max(((length + PAGE - 1) // PAGE for length in lengths), default=0)
+        rows = page_table[:len(lengths), :width].tolist()
+        index = {0: 0}
+        ends = [0]
+        remapped = [[0] * width for _ in lengths]
+        for row, (length, ids) in enumerate(zip(lengths, rows)):
+            for i, page in enumerate(ids[:(length + PAGE - 1) // PAGE]):
+                if not 0 <= page < layer.pages:
+                    raise ValueError("inkling_kv12s: invalid physical page in prefill gather")
+                slot = index.get(page)
+                if slot is None:
+                    slot = index[page] = len(ends)
+                    ends.append(0)
+                if page:
+                    ends[slot] = max(ends[slot], min(PAGE, length - i * PAGE))
+                remapped[row][i] = slot
+        count = len(ends)
+        if count > self.max_pages:
+            return None
+        need = 2 * count * PAGE * layer.heads * DIM
+        if need > self.buffer.numel():
+            return None
+        k_buf = self.buffer[:count * PAGE * layer.heads * DIM].view(count, PAGE, layer.heads, DIM).view(torch.bfloat16)
+        table = torch.zeros_like(page_table)
+        if width:
+            table[:len(lengths), :width] = torch.tensor(remapped, dtype=torch.int32, device=layer.device)
+        ids = torch.tensor(list(index), dtype=torch.int32, device=layer.device)
+        counts = torch.tensor(ends, dtype=torch.int32, device=layer.device)
+        return ids, counts, count, k_buf, table
+
+    def gather_meta_captured(self, layer, page_table, seq_k):
+        """Device-side page remapping without launching Triton BF16 decode (for direct kv12s -> MXFP8 in CUDA graphs)."""
+        cap = self.max_pages
+        if cap < 2:
+            raise ValueError("inkling_kv12s: a captured prefix scratch needs at least two pages")
+        batch, width = seq_k.numel(), page_table.shape[1]
+        device = layer.device
+        seq = seq_k.to(torch.int64).clamp(0, width * PAGE)
+        pages = (seq + PAGE - 1) // PAGE
+        first = torch.cumsum(pages, 0) - pages + 1
+        fits = pages.sum() + 1 <= cap
+        col = torch.arange(width, device=device)
+        use = (col[None, :] < pages[:, None]) & fits
+        slot = first[:, None] + col[None, :]
+        table = torch.zeros_like(page_table)
+        table[:batch, :width] = torch.where(use, slot, 0).to(page_table.dtype)
+        dest = torch.where(use, slot, cap).reshape(-1)
+        ids = torch.zeros(cap + 1, dtype=torch.int32, device=device)
+        ids.scatter_(0, dest, page_table[:batch, :width].reshape(-1).to(torch.int32))
+        rows = (seq[:, None] - col[None, :] * PAGE).clamp(0, PAGE)
+        ends = torch.zeros(cap + 1, dtype=torch.int32, device=device)
+        ends.scatter_(0, dest, torch.where(use, rows, 0).reshape(-1).to(torch.int32))
+        k_buf = self.buffer[:cap * PAGE * layer.heads * DIM].view(cap, PAGE, layer.heads, DIM).view(torch.bfloat16)
+        return ids, ends, cap, k_buf, table, fits
 
     def gather(self, layer, q, page_table, seq_k, cu_q):
         lengths, _ = validate_paged(q, layer, page_table, seq_k, cu_q)
@@ -504,7 +714,7 @@ def prepare_partials(layer, q, page_table, seqused_k, rel_bias, scale, *, config
     group = heads_q // heads_k
     if config is None:
         sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-        config = stock_config(batch, heads_k, qlen, page_table.shape[1] * PAGE, sms)
+        config = _select_config(batch, heads_k, qlen, page_table.shape[1] * PAGE, sms)
     splits, block_n = config
     if splits < 1 or block_n not in (32, 64, 128):
         raise ValueError("inkling_kv12s: unsupported compact split or tile width")
@@ -545,3 +755,59 @@ def partials(layer, q, page_table, seqused_k, rel_bias, scale, *, config=None, p
     if resources is not None:
         resources.update(registers=kernel.n_regs, spills=kernel.n_spills, shared_bytes=kernel.metadata.shared)
     return outputs
+
+
+def inkernel_bias_partials(layer, q, page_table, seqused_k, r, proj, scale, *, config=None, pdl=True, cu_q=None,
+                           qmax=None, resources=None, device_metadata=False):
+    """Packed 12-bit split-KV attention computing relative bias in-kernel from r [..., :16] and proj [16, extent]."""
+    if device_metadata:
+        validate_paged_geometry(q, layer, page_table, seqused_k, cu_q)
+        if cu_q is not None and (qmax is None or qmax < 1):
+            raise ValueError("inkling_kv12s: ragged capture requires a static query bound")
+        max_q = qmax
+    else:
+        _, lengths = validate_paged(q, layer, page_table, seqused_k, cu_q, qmax)
+        max_q = max(lengths, default=0)
+    tokens, heads_q, d = q.shape
+    batch = seqused_k.numel()
+    heads_k = layer.heads
+    ragged = cu_q is not None
+    d_rel, extent = proj.shape
+    if (not batch or not tokens or q.stride(-1) != 1 or r.ndim != 3
+            or r.shape[0] < tokens or r.shape[1] != heads_q or r.shape[2] < d_rel
+            or r.stride(-1) != 1 or r.device != q.device
+            or not proj.is_contiguous() or proj.dtype != r.dtype or d_rel != 16):
+        raise ValueError("inkling_kv12s: unsupported in-kernel bias compact attention layout")
+    qlen = max(1, max_q) if ragged else tokens // batch
+    group = heads_q // heads_k
+    if config is None:
+        sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+        config = _select_config(batch, heads_k, qlen, page_table.shape[1] * PAGE, sms)
+    splits, block_n = config
+    if splits < 1 or block_n not in (32, 64, 128):
+        raise ValueError("inkling_kv12s: unsupported compact split or tile width")
+    cfg = _compact_config(qlen, group, ragged=ragged)
+    query_tiles = triton.cdiv(qlen * group, cfg.query_tile)
+    max_local_qi = min(max(qlen - 1, 0), (cfg.query_tile + group - 1) // group)
+    wb = max(16, triton.next_power_of_2(block_n + max_local_qi))
+    o = torch.empty((splits, tokens, 1, heads_q, d), dtype=torch.float32, device=q.device)
+    m = torch.empty(o.shape[:-1], dtype=o.dtype, device=q.device)
+    l = torch.empty_like(m)
+    if ragged:
+        o.zero_()
+        m.fill_(float("-inf"))
+        l.zero_()
+    kernel = _packed_inkernel_bias_partials[(batch * heads_k, splits, query_tiles)](
+        q, *_planes(layer), page_table, seqused_k, cu_q if ragged else seqused_k,
+        r, proj, o, m, l, scale, tokens,
+        q.stride(0), q.stride(1), layer.page_stride, layer.pages, page_table.stride(0),
+        page_table.shape[1], layer.stage.shape[0], layer.overflow.shape[0],
+        r.stride(0), r.stride(1), heads_k, qlen, group,
+        cfg.query_tile, d, d_rel, PAGE, extent, block_n, cfg.key_load_tile, wb, pdl, ragged,
+        num_warps=cfg.num_warps, num_stages=cfg.num_stages,
+        **({"launch_pdl": True} if pdl else {}),
+    )
+    if resources is not None:
+        resources.update(cfg._asdict(), key_tile=block_n, splits=splits, query_tiles=query_tiles, wb=wb,
+                         registers=kernel.n_regs, spills=kernel.n_spills, shared_bytes=kernel.metadata.shared)
+    return o, m, l

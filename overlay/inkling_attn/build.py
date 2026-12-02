@@ -16,6 +16,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOURCES = (os.path.join(HERE, "csrc", "inkling_attn_ext.cu"),)
 HEADERS = (
+    os.path.join(HERE, "csrc", "kv12s_unpack.cuh"),
     os.path.join(HERE, "csrc", "attn_kernel.cuh"),
     os.path.join(HERE, "csrc", "attn_mxfp8.cuh"),
 )

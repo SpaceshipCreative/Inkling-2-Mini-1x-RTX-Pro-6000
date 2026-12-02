@@ -19,6 +19,8 @@ PackedSpec = None
 # Target sliding-window band stored page-major (see swa_layout): avoids GPU TLB misses
 # of the unified arena's token-major entries in the compact verify attention.
 _SWA_PAGE_MAJOR = os.environ.get("INKLING_KV12S_SWA_PAGE_MAJOR", "1").strip().lower() not in ("0", "off", "false", "no")
+# Opt-in: compute relative bias in-kernel inside global packed verify partials (avoids writing/reading [T, 24, 1024] BF16).
+_INKERNEL_BIAS = os.environ.get("INKLING_KV12S_INKERNEL_BIAS", "0").strip().lower() in ("1", "on", "true", "yes")
 
 
 # Eager prefill decodes the visit's referenced pages into a bounded BF16 copy and
@@ -816,12 +818,12 @@ def _packed_prefill_in_capture(q, layer, page_table, cu_seqlens_q, seqused_k, so
     lse = torch.empty((heads, t), dtype=torch.float32, device=q.device)
     if r.stride(-1) != 1:
         r = r.contiguous()
-    projp = (torch.empty(((proj.shape[1] + 1) * ops.D_REL,), dtype=torch.bfloat16, device=q.device)
-             if ops.PACKED_PROJ else None)
+    ext = build.load()
+    projp, projp_ready = ops.get_packed_proj(ext, proj, packed=ops.PACKED_PROJ)
     planes = [*layer.planes, layer.stage, layer.overflow]
-    build.load().fwd(q, layer.raw, layer.raw, page_table, cu_seqlens_q, seqused_k, r, proj, out, lse,
-                     float(softmax_scale), -1, projp, ops.WARPS if warps is None else int(warps), planes,
-                     ops.W8_FROM, gate=gate, sinks=sinks, y=y, zero_tail=bool(zero_tail))
+    ext.fwd(q, layer.raw, layer.raw, page_table, cu_seqlens_q, seqused_k, r, proj, out, lse,
+            float(softmax_scale), -1, projp, ops.WARPS if warps is None else int(warps), planes,
+            ops.W8_FROM, gate=gate, sinks=sinks, y=y, zero_tail=bool(zero_tail), projp_ready=projp_ready)
     return out, lse
 
 
@@ -876,17 +878,27 @@ def dispatch_packed_fa4(stock, layer, kwargs, *, warps=None):
                     out=kwargs["out"], warps=warps, **gk,
                 )
             else:
-                # The prefix in the BF16 scratch when it fits (device decision), else the
+                # The prefix in the BF16/MXFP8 scratch when it fits (device decision), else the
                 # packed loader: two launches into one output, the inactive one with no
                 # query rows (a zero-row request has no work item; it writes nothing).
-                from inkling_attn.ops import prefill_attention
+                from inkling_attn import ops as attn_ops
 
-                k, v, local, fits = scratch.gather_captured(layer, table, seq_k)
                 none = torch.zeros_like(cu_q)
-                _, lse_bf16 = prefill_attention(
-                    q, k, v, local, torch.where(fits, cu_q, none), seq_k, bias, proj, kwargs["softmax_scale"],
-                    None, out=kwargs["out"], warps=warps, **gk,
-                )
+                direct_res = None
+                if attn_ops.use_direct_kv12s_mx(q.shape[0]):
+                    ids, ends, cap, k_buf, local, fits = scratch.gather_meta_captured(layer, table, seq_k)
+                    direct_res = attn_ops.prefill_attention_mx_packed(
+                        q, layer, ids, ends, cap, k_buf, local, torch.where(fits, cu_q, none), seq_k,
+                        bias, proj, kwargs["softmax_scale"], out=kwargs["out"], **gk,
+                    )
+                if direct_res is not None:
+                    _, lse_bf16 = direct_res
+                else:
+                    k, v, local, fits = scratch.gather_captured(layer, table, seq_k)
+                    _, lse_bf16 = attn_ops.prefill_attention(
+                        q, k, v, local, torch.where(fits, cu_q, none), seq_k, bias, proj, kwargs["softmax_scale"],
+                        None, out=kwargs["out"], warps=warps, **gk,
+                    )
                 _, lse_packed = _packed_prefill_in_capture(
                     q, layer, table, torch.where(fits, none, cu_q), seq_k, kwargs["softmax_scale"], r=bias,
                     proj=proj, out=kwargs["out"], warps=warps, **gk, **({"zero_tail": False} if gk else {}),
@@ -897,25 +909,37 @@ def dispatch_packed_fa4(stock, layer, kwargs, *, warps=None):
             STATS["kernel"] += 1
             return result if kwargs.get("return_softmax_lse") else result[0]
         scratch = _PREFIX_SCRATCH[0] if _PREFIX_SCRATCH else None
-        copy = (scratch.gather(layer, q, table, seq_k, cu_q)
-                if scratch is not None and q.shape[0] >= _SCRATCH_MIN_TOKENS else None)
-        if copy is not None:
-            from inkling_attn.ops import prefill_attention
-
-            k, v, local = copy
-            result = prefill_attention(
-                q, k, v, local, cu_q, seq_k, bias, proj, kwargs["softmax_scale"], None,
-                out=kwargs["out"], warps=warps, **gk,
-            )
-            if g:
-                result = (kwargs["out"], result[1])  # FA4's (out, lse); gate_sink takes y from the visit
-        else:
-            result = packed_prefill_attention(
-                q, layer, table, cu_q, seq_k, kwargs["softmax_scale"], r=bias, proj=proj,
-                out=kwargs["out"], warps=warps, **gk,
-            )
-            if g:
-                result = (kwargs["out"], result[1])
+        from inkling_attn import ops as attn_ops
+        direct_done = False
+        if scratch is not None and q.shape[0] >= _SCRATCH_MIN_TOKENS and attn_ops.use_direct_kv12s_mx(q.shape[0]):
+            meta = scratch.gather_meta_eager(layer, q, table, seq_k, cu_q)
+            if meta is not None:
+                ids, ends, count, k_buf, local = meta
+                direct_res = attn_ops.prefill_attention_mx_packed(
+                    q, layer, ids, ends, count, k_buf, local, cu_q, seq_k,
+                    bias, proj, kwargs["softmax_scale"], out=kwargs["out"], **gk,
+                )
+                if direct_res is not None:
+                    result = (kwargs["out"], direct_res[1]) if g else direct_res
+                    direct_done = True
+        if not direct_done:
+            copy = (scratch.gather(layer, q, table, seq_k, cu_q)
+                    if scratch is not None and q.shape[0] >= _SCRATCH_MIN_TOKENS else None)
+            if copy is not None:
+                k, v, local = copy
+                result = attn_ops.prefill_attention(
+                    q, k, v, local, cu_q, seq_k, bias, proj, kwargs["softmax_scale"], None,
+                    out=kwargs["out"], warps=warps, **gk,
+                )
+                if g:
+                    result = (kwargs["out"], result[1])  # FA4's (out, lse); gate_sink takes y from the visit
+            else:
+                result = packed_prefill_attention(
+                    q, layer, table, cu_q, seq_k, kwargs["softmax_scale"], r=bias, proj=proj,
+                    out=kwargs["out"], warps=warps, **gk,
+                )
+                if g:
+                    result = (kwargs["out"], result[1])
         if g:
             gate_commit(g, kwargs["out"])
         STATS["kernel"] += 1
@@ -1059,21 +1083,24 @@ def _register_partials(module):
                 return original(q, k_cache, v_cache, page_table, seqused_k, rel_bias, softmax_scale, out,
                                 window_size_left=window_size_left, verify=verify)
             import torch
-            from .attention import partials
+            from .attention import inkernel_bias_partials, partials
 
             if window_size_left is not None:
                 raise RuntimeError("inkling_kv12s: compact loader is for global visits")
+            visit = _FORWARD.get()
+            layout = {"cu_q": visit.cu_q, "qmax": visit.qmax} if visit is not None and visit.ragged else {}
             if rel_bias.shape[-1] == 128:
                 from inkling_vattn.patch import _take
 
                 proj = _take(rel_bias)
                 if proj is None:
                     raise RuntimeError("inkling_kv12s: missing verify bias marker")
+                if _INKERNEL_BIAS:
+                    return inkernel_bias_partials(k_cache, q, page_table, seqused_k, rel_bias, proj, softmax_scale,
+                                                  device_metadata=True, **layout)
                 rel_bias = torch.einsum("thd,de->the", rel_bias[..., :proj.shape[0]], proj)
             if rel_bias.shape[-1] != 1024:
                 raise RuntimeError("inkling_kv12s: unexpected verify bias width")
-            visit = _FORWARD.get()
-            layout = {"cu_q": visit.cu_q, "qmax": visit.qmax} if visit is not None and visit.ragged else {}
             return partials(k_cache, q, page_table, seqused_k, rel_bias, softmax_scale,
                             device_metadata=True, **layout)
         return call
@@ -1087,9 +1114,9 @@ def _register_model(module):
 
     def keep_stock_projection(original):
         def prologue(self, *args, **kwargs):
-            if self.is_local:
+            if self.is_local or _INKERNEL_BIAS:
                 return original(self, *args, **kwargs)
-            # Packed partials consume the stock 1024-column BF16 projection.
+            # Packed partials consume the stock 1024-column BF16 projection unless INKLING_KV12S_INKERNEL_BIAS=1.
             # Leave VATTN's in-kernel projection available on raw SWA layers.
             token = BYPASS_BIAS.set(True)
             try:

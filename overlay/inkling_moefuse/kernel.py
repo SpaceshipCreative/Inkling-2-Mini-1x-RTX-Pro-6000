@@ -85,7 +85,62 @@ def swiglu_quant_1152(torch, acc, acc_amax, w_amax, w_denom, gammas, offsets, ga
     return values, x_scales, amax_out
 
 
-def w2_combine_bf16(torch, values, scales, weight, weight_scales, offsets, acc_amax, w_amax, w_denom, dst2src, top_k, tokens):
+W2_MODE = os.environ.get("INKLING_MOEFUSE_W2_MODE", "auto").strip().lower() or "auto"
+
+
+def _resolve_w2_tile_mode(tokens: int, tile_mode: int | None = None) -> int:
+    if tile_mode is not None:
+        return int(tile_mode)
+    if W2_MODE in ("0", "noswap", "128"):
+        return 0
+    if W2_MODE in ("1", "swap64"):
+        return 1
+    if W2_MODE in ("2", "swap128"):
+        return 2
+    # auto: match SM120-swept w2 tile winners (swap64 <=1792, swap128 <=3072, noswap 128x128 above)
+    if tokens <= 1792:
+        return 1
+    if tokens <= 3072:
+        return 2
+    return 0
+
+
+def w13_swiglu_quant_1152(torch, values, scales, weight, weight_scales, offsets,
+                          acc_amax, w_amax, w_denom, gammas, gate_cap, up_cap):
+    dev = values.device
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    ws = _workspaces.get(idx)
+    sm = _sm_counts.get(idx)
+    if ws is None or sm is None:
+        ws, sm = prepare(torch, dev)
+    int_ws, flt_ws = ws
+    rows = values.shape[0]
+    experts = offsets.shape[0] - 1
+    n = 1152
+    scale_k = 72  # (1152 + 63) // 64 * 4
+    padded_rows = ((rows + experts * 127) // 128 + 1) * 128
+    swiglu_bf16 = torch.empty((rows, n), dtype=torch.bfloat16, device=dev)
+    amax_out = torch.zeros(rows, dtype=torch.float32, device=dev)
+    out_values = torch.empty((rows, n // 2), dtype=torch.uint8, device=dev)
+    x_scales = torch.empty((padded_rows, scale_k), dtype=torch.uint8, device=dev)
+    stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+    w_sf_flat = weight_scales.view(torch.uint8).reshape(weight.shape[0], -1)
+    a_sf = scales.view(torch.uint8)
+    mod = module()
+    mod.w13_swiglu_bf16_sm120(
+        int_ws, flt_ws, values, weight, a_sf, w_sf_flat, offsets,
+        acc_amax, w_amax, w_denom, gammas, float(gate_cap), float(up_cap),
+        swiglu_bf16, amax_out, int(idx), stream_ptr,
+    )
+    blocks = min(rows, sm * 8)
+    mod.fast_quant_known_amax_1152(
+        swiglu_bf16, amax_out, offsets, out_values, x_scales, int(blocks), stream_ptr,
+    )
+    return out_values, x_scales, amax_out
+
+
+def w2_combine_bf16(torch, values, scales, weight, weight_scales, offsets, acc_amax, w_amax, w_denom, dst2src, top_k, tokens,
+                    tile_mode: int | None = None):
     dev = values.device
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
     ws = _workspaces.get(idx)
@@ -97,8 +152,9 @@ def w2_combine_bf16(torch, values, scales, weight, weight_scales, offsets, acc_a
     stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
     w_sf_flat = weight_scales.view(torch.uint8).reshape(weight.shape[0], -1)
     a_sf = scales.view(torch.uint8)
+    mode = _resolve_w2_tile_mode(tokens, tile_mode)
     module().w2_combine_bf16_sm120(
         int_ws, flt_ws, values, weight, a_sf, w_sf_flat, offsets,
-        acc_amax, w_amax, w_denom, dst2src, int(top_k), out, int(idx), stream_ptr,
+        acc_amax, w_amax, w_denom, dst2src, int(top_k), out, int(mode), int(idx), stream_ptr,
     )
     return out

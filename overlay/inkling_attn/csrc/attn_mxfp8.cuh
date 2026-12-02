@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cmath>
 
+#include "kv12s_unpack.cuh"
+
 namespace inkling_attn_mx {
 
 constexpr int kD = 128;
@@ -94,6 +96,7 @@ __global__ void quantize_active_v_mxfp8(const __nv_bfloat16* __restrict__ v,
                                         int pt_cols, int num_pages, int page_size, int hkv,
                                         uint8_t* __restrict__ v_fp8,
                                         uint8_t* __restrict__ v_sf) {
+  __shared__ __align__(16) uint32_t s_out[kD][8];  // 4 KiB staging for 100% coalesced uint4 global writes
   const int blk_per_page = page_size >> 5;
   const int d = threadIdx.x;  // 0..127
 
@@ -140,10 +143,9 @@ __global__ void quantize_active_v_mxfp8(const __nv_bfloat16* __restrict__ v,
     }
     float inv_s;
     const uint8_t sf = amax_to_ue8m0(amax, inv_s);
-    const long long out_sf_idx = ((static_cast<long long>(page) * blk_per_page + b32) * hkv + h) * kD + d;
-    v_sf[out_sf_idx] = sf;
+    const long long base_sf_idx = ((static_cast<long long>(page) * blk_per_page + b32) * hkv + h) * kD;
+    v_sf[base_sf_idx + d] = sf;
 
-    uint32_t* dst32 = reinterpret_cast<uint32_t*>(v_fp8 + out_sf_idx * 32);
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
 #pragma unroll
@@ -152,13 +154,76 @@ __global__ void quantize_active_v_mxfp8(const __nv_bfloat16* __restrict__ v,
         const int k1 = k0 + 1;
         const int k2 = k0 + 8;
         const int k3 = k0 + 9;
-        dst32[half * 4 + qd] = pack_e4m3x4(vals[k0] * inv_s, vals[k1] * inv_s, vals[k2] * inv_s, vals[k3] * inv_s);
+        s_out[d][half * 4 + qd] = pack_e4m3x4(vals[k0] * inv_s, vals[k1] * inv_s, vals[k2] * inv_s, vals[k3] * inv_s);
       }
     }
+    __syncthreads();
+    const uint4* s_u4 = reinterpret_cast<const uint4*>(s_out);
+    uint4* g_u4 = reinterpret_cast<uint4*>(v_fp8 + base_sf_idx * 32);
+    g_u4[d] = s_u4[d];
+    g_u4[d + kD] = s_u4[d + kD];
+    __syncthreads();
   }
 }
 
-// Persistent active-page K quantizer (for 2b test candidate only).
+// Fast strided batch-wide K channel mean estimator [hkv, 128] FP32 for K-mean smoothing (MXFP8_QK).
+// Because softmax is invariant to subtracting any key-independent vector mu_h (with exact LSE correction
+// +<Q_i, mu_h> * scale in the epilogue), a single batch-wide mu_h keeps shared radix pages identical across
+// requests while removing channel DC outliers in ~3 us with zero atomic adds.
+__global__ void compute_k_mean_bf16(const __nv_bfloat16* __restrict__ k,
+                                    long long k_sp, long long k_ss, long long k_sh,
+                                    const int* __restrict__ page_table, long long pt_s,
+                                    const int* __restrict__ cu_q,
+                                    const int* __restrict__ seq_k, int n_req,
+                                    int pt_cols, int num_pages, int page_size, int hkv,
+                                    float* __restrict__ k_mean) {
+  __shared__ float s_sum[4][kD];
+  __shared__ int s_cnt[4];
+  const int h = blockIdx.x;
+  const int d = threadIdx.x;   // 0..127
+  const int ty = threadIdx.y;  // 0..3
+  if (h >= hkv) return;
+
+  int total_tok = 0;
+  for (int r = 0; r < n_req; ++r) {
+    if (cu_q[r + 1] <= cu_q[r]) continue;
+    total_tok += min(max(seq_k[r], 0), pt_cols * page_size);
+  }
+  const int n_samples = min(total_tok, 512);
+  float sum = 0.f;
+  int cnt = 0;
+  for (int s = ty; s < n_samples; s += 4) {
+    int rem = static_cast<int>((static_cast<long long>(s) * total_tok) / n_samples);
+    int req = 0, tok = 0;
+    for (int r = 0; r < n_req; ++r) {
+      if (cu_q[r + 1] <= cu_q[r]) continue;
+      const int sk = min(max(seq_k[r], 0), pt_cols * page_size);
+      if (rem < sk) {
+        req = r;
+        tok = rem;
+        break;
+      }
+      rem -= sk;
+    }
+    const int col = tok / page_size;
+    const int slot = tok % page_size;
+    const int page = page_table[static_cast<long long>(req) * pt_s + col];
+    if (page < 0 || page >= num_pages) continue;
+    sum += __bfloat162float(
+        k[static_cast<long long>(page) * k_sp + static_cast<long long>(slot) * k_ss + static_cast<long long>(h) * k_sh + d]);
+    ++cnt;
+  }
+  s_sum[ty][d] = sum;
+  if (d == 0) s_cnt[ty] = cnt;
+  __syncthreads();
+  if (ty == 0) {
+    const int tot_cnt = s_cnt[0] + s_cnt[1] + s_cnt[2] + s_cnt[3];
+    const float tot_sum = s_sum[0][d] + s_sum[1][d] + s_sum[2][d] + s_sum[3][d];
+    k_mean[static_cast<long long>(h) * kD + d] = tot_cnt > 0 ? (tot_sum / static_cast<float>(tot_cnt)) : 0.f;
+  }
+}
+
+// Persistent active-page K quantizer (for 2b test candidate only; optional batch-wide K-mean subtraction).
 // Output layout:
 //   k_fp8 [num_pages, page_size, hkv, 128] uint8
 //   k_sf  [num_pages, page_size/64, hkv, 64, 4] uint8 (256 contiguous bytes per 64-key tile -> coalesced cp.async16!)
@@ -168,6 +233,7 @@ __global__ void quantize_active_k_mxfp8(const __nv_bfloat16* __restrict__ k,
                                         const int* __restrict__ cu_q,
                                         const int* __restrict__ seq_k, int n_req,
                                         int pt_cols, int num_pages, int page_size, int hkv,
+                                        const float* __restrict__ k_mean,
                                         uint8_t* __restrict__ k_fp8,
                                         uint8_t* __restrict__ k_sf) {
   const int b64_per_page = page_size >> 6;
@@ -202,8 +268,9 @@ __global__ void quantize_active_k_mxfp8(const __nv_bfloat16* __restrict__ k,
     const int page = page_table[static_cast<long long>(req) * pt_s + col];
     if (page < 0 || page >= num_pages) continue;
 
-    const float val = __bfloat162float(
+    float val = __bfloat162float(
         k[static_cast<long long>(page) * k_sp + static_cast<long long>(slot) * k_ss + static_cast<long long>(h) * k_sh + d]);
+    if (k_mean != nullptr) val -= k_mean[static_cast<long long>(h) * kD + d];
     float amax = fabsf(val);
 #pragma unroll
     for (int off = 16; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
@@ -221,6 +288,228 @@ __global__ void quantize_active_k_mxfp8(const __nv_bfloat16* __restrict__ k,
   }
 }
 
+// Direct kv12s -> MXFP8 V (eliminates BF16 V PrefixScratch write + read round-trip).
+// Grid: (num_dst, kv_heads, 4), Block: 128. Each CTA unpacks 32 keys of V into SMEM and writes coalesced v_fp8/v_sf.
+__global__ void unpack_kv12s_v_mxfp8(const inkling_attn::PackedKVView pv,
+                                     const int* __restrict__ ids,
+                                     const int* __restrict__ ends,
+                                     uint8_t* __restrict__ v_fp8,
+                                     uint8_t* __restrict__ v_sf) {
+  const int dst_page = blockIdx.x;
+  const int h = blockIdx.y;
+  const int b32 = blockIdx.z;  // 0..3 (page_size == 128)
+  const int end = ends[dst_page];
+  const int row0 = b32 << 5;
+  if (end <= row0) return;
+
+  __shared__ __align__(16) __nv_bfloat16 sV_bf[32][kD];
+  __shared__ __align__(16) uint32_t s_out[kD][8];
+
+  const int phys = ids[dst_page];
+  const int tid = threadIdx.x;
+  const int dim = (tid & 15) * 8;
+  const int r_base = tid >> 4;  // 0..7
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = r_base + i * 8;
+    const int row = row0 + r;
+    const uint4 vec = inkling_attn::unpack_kv12s_vec8(pv, phys, /*kind=V=*/1, h, row, dim, row < end);
+    *reinterpret_cast<uint4*>(&sV_bf[r][dim]) = vec;
+  }
+  __syncthreads();
+
+  const int d = tid;
+  float vals[32];
+  float amax = 0.f;
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    const float x = __bfloat162float(sV_bf[j][d]);
+    vals[j] = x;
+    amax = fmaxf(amax, fabsf(x));
+  }
+  float inv_s;
+  const uint8_t sf = amax_to_ue8m0(amax, inv_s);
+  const long long base_sf_idx = ((static_cast<long long>(dst_page) * 4 + b32) * pv.kv_heads + h) * kD;
+  v_sf[base_sf_idx + d] = sf;
+
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+#pragma unroll
+    for (int qd = 0; qd < 4; ++qd) {
+      const int k0 = 16 * half + 2 * qd;
+      s_out[d][half * 4 + qd] = pack_e4m3x4(
+          vals[k0] * inv_s, vals[k0 + 1] * inv_s, vals[k0 + 8] * inv_s, vals[k0 + 9] * inv_s);
+    }
+  }
+  __syncthreads();
+
+  const uint4* s_u4 = reinterpret_cast<const uint4*>(s_out);
+  uint4* g_u4 = reinterpret_cast<uint4*>(v_fp8 + base_sf_idx * 32);
+  g_u4[d] = s_u4[d];
+  g_u4[d + kD] = s_u4[d + kD];
+}
+
+// Direct kv12s -> BF16 K scratch (skips V completely; coalesced 16-byte stores).
+// Grid: (num_dst, kv_heads, 4), Block: 128.
+__global__ void unpack_kv12s_k_bf16(const inkling_attn::PackedKVView pv,
+                                    const int* __restrict__ ids,
+                                    const int* __restrict__ ends,
+                                    __nv_bfloat16* __restrict__ k_bf16,
+                                    long long k_sp, long long k_ss, long long k_sh) {
+  const int dst_page = blockIdx.x;
+  const int h = blockIdx.y;
+  const int b32 = blockIdx.z;
+  const int end = ends[dst_page];
+  const int row0 = b32 << 5;
+  if (end <= row0) return;
+
+  const int phys = ids[dst_page];
+  const int tid = threadIdx.x;
+  const int dim = (tid & 15) * 8;
+  const int r_base = tid >> 4;
+  __nv_bfloat16* page_dst = k_bf16 + static_cast<long long>(dst_page) * k_sp + static_cast<long long>(h) * k_sh + dim;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int row = row0 + r_base + i * 8;
+    const uint4 vec = inkling_attn::unpack_kv12s_vec8(pv, phys, /*kind=K=*/0, h, row, dim, row < end);
+    *reinterpret_cast<uint4*>(page_dst + static_cast<long long>(row) * k_ss) = vec;
+  }
+}
+
+// Fast strided batch-wide K channel mean directly from kv12s (for direct kv12s + MXFP8_QK smoothing).
+// Grid: (kv_heads, 1), Block: 128.
+__global__ void compute_k_mean_kv12s(const inkling_attn::PackedKVView pv,
+                                     const int* __restrict__ ids,
+                                     const int* __restrict__ ends,
+                                     int num_dst,
+                                     float* __restrict__ k_mean) {
+  __shared__ int s_warp_act[4];
+  __shared__ int s_warp_max[4];
+  __shared__ float s_acc[8][kD];
+  __shared__ int s_cnt[8];
+
+  const int h = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  if (h >= pv.kv_heads) return;
+
+  int local_act = 0;
+  int local_max = 0;
+  for (int p = 1 + tid; p < num_dst; p += 128) {
+    if (ends[p] > 0) {
+      ++local_act;
+      local_max = p;
+    }
+  }
+#pragma unroll
+  for (int off = 16; off >= 1; off >>= 1) {
+    local_act += __shfl_xor_sync(0xffffffffu, local_act, off);
+    local_max = max(local_max, __shfl_xor_sync(0xffffffffu, local_max, off));
+  }
+  if (lane == 0) {
+    s_warp_act[warp] = local_act;
+    s_warp_max[warp] = local_max;
+  }
+  __syncthreads();
+  const int active_pages = s_warp_act[0] + s_warp_act[1] + s_warp_act[2] + s_warp_act[3];
+  const int max_p = max(max(s_warp_max[0], s_warp_max[1]), max(s_warp_max[2], s_warp_max[3]));
+  if (active_pages <= 0) {
+    k_mean[static_cast<long long>(h) * kD + tid] = 0.f;
+    return;
+  }
+
+  const int stride_p = max(1, active_pages / 256);
+  const int lane_p = tid >> 4;     // 0..7
+  const int dim = (tid & 15) * 8;  // 0, 8, ..., 120
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  int cnt = 0;
+  for (int p = 1 + lane_p * stride_p; p <= max_p; p += 8 * stride_p) {
+    const int end = ends[p];
+    if (end <= 0) continue;
+    const int phys = ids[p];
+    const uint4 v0 = inkling_attn::unpack_kv12s_vec8(pv, phys, /*kind=K=*/0, h, 0, dim, true);
+    const __nv_bfloat16* bf0 = reinterpret_cast<const __nv_bfloat16*>(&v0);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) acc[i] += __bfloat162float(bf0[i]);
+    ++cnt;
+    if (end > 64) {
+      const uint4 v1 = inkling_attn::unpack_kv12s_vec8(pv, phys, /*kind=K=*/0, h, 64, dim, true);
+      const __nv_bfloat16* bf1 = reinterpret_cast<const __nv_bfloat16*>(&v1);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) acc[i] += __bfloat162float(bf1[i]);
+      ++cnt;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) s_acc[lane_p][dim + i] = acc[i];
+  if (dim == 0) s_cnt[lane_p] = cnt;
+  __syncthreads();
+
+  int tot_cnt = 0;
+  float tot_sum = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    tot_cnt += s_cnt[i];
+    tot_sum += s_acc[i][tid];
+  }
+  k_mean[static_cast<long long>(h) * kD + tid] = tot_cnt > 0 ? (tot_sum / static_cast<float>(tot_cnt)) : 0.f;
+}
+
+// Direct kv12s -> MXFP8 K (eliminates BF16 K scratch round-trip completely when MXFP8_QK=1).
+// Grid: (num_dst, kv_heads, 4), Block: 128.
+__global__ void unpack_kv12s_k_mxfp8(const inkling_attn::PackedKVView pv,
+                                     const int* __restrict__ ids,
+                                     const int* __restrict__ ends,
+                                     const float* __restrict__ k_mean,
+                                     uint8_t* __restrict__ k_fp8,
+                                     uint8_t* __restrict__ k_sf) {
+  const int dst_page = blockIdx.x;
+  const int h = blockIdx.y;
+  const int b32 = blockIdx.z;
+  const int end = ends[dst_page];
+  const int row0 = b32 << 5;
+  if (end <= row0) return;
+
+  __shared__ __align__(16) __nv_bfloat16 sK_bf[32][kD];
+  const int phys = ids[dst_page];
+  const int tid = threadIdx.x;
+  const int dim = (tid & 15) * 8;
+  const int r_base = tid >> 4;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = r_base + i * 8;
+    const int row = row0 + r;
+    const uint4 vec = inkling_attn::unpack_kv12s_vec8(pv, phys, /*kind=K=*/0, h, row, dim, row < end);
+    *reinterpret_cast<uint4*>(&sK_bf[r][dim]) = vec;
+  }
+  __syncthreads();
+
+  const int d = tid;
+  const int blk = tid >> 5;
+  const int lane = tid & 31;
+  const float mu = k_mean != nullptr ? k_mean[static_cast<long long>(h) * kD + d] : 0.f;
+  const int valid_rows = min(32, end - row0);
+  for (int r = 0; r < valid_rows; ++r) {
+    const int slot = row0 + r;
+    const float val = __bfloat162float(sK_bf[r][d]) - mu;
+    float amax = fabsf(val);
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    float inv_s;
+    const uint8_t sf = amax_to_ue8m0(amax, inv_s);
+    const uint16_t p = pack_e4m3x2(val * inv_s, 0.f);
+    const long long out_row = (static_cast<long long>(dst_page) * 128 + slot) * pv.kv_heads + h;
+    k_fp8[out_row * kD + d] = static_cast<uint8_t>(p & 0xffu);
+    if (lane == 0) {
+      const int b64 = slot >> 6;
+      const int r64 = slot & 63;
+      const long long sf_idx = (((static_cast<long long>(dst_page) * 2 + b64) * pv.kv_heads + h) * 64 + r64) * 4 + blk;
+      k_sf[sf_idx] = sf;
+    }
+  }
+}
+
 struct MxParams {
   const __nv_bfloat16* q;
   long long q_st, q_sh;
@@ -228,6 +517,7 @@ struct MxParams {
   long long k_sp, k_ss, k_sh;
   const uint8_t* k_fp8;
   const uint8_t* k_sf;
+  const float* k_mean;  // optional [hkv, 128] FP32 batch-wide K mean (when smoothed MXFP8 QK is active)
   const uint8_t* v_fp8;
   const uint8_t* v_sf;
   const int* page_table;
@@ -297,6 +587,7 @@ __global__ void __launch_bounds__(256, 1) prefill_fwd_mx(const MxParams p) {
   uint32_t qa_bf[kMXQK ? 1 : 8][4];
   uint32_t qa_mx[kMXQK ? 4 : 1][4];
   uint8_t q_sf[kMXQK ? 4 : 1];
+  float q_dot_mu[2] = {0.f, 0.f};
   uint32_t ra[4];
   {
     const int r0 = wrow0 + g, r1 = r0 + 8;
@@ -314,6 +605,7 @@ __global__ void __launch_bounds__(256, 1) prefill_fwd_mx(const MxParams p) {
         qa_bf[kk][3] = v1 ? ld_u32(q1 + c + 8) : 0u;
       }
     } else {
+      const float* mu_ptr = p.k_mean != nullptr ? (p.k_mean + static_cast<long long>(kvh) * kD) : nullptr;
 #pragma unroll
       for (int kk = 0; kk < 4; ++kk) {
         float x0[8], x1[8];
@@ -337,6 +629,14 @@ __global__ void __launch_bounds__(256, 1) prefill_fwd_mx(const MxParams p) {
           m0v = fmaxf(m0v, fmaxf(fabsf(x0[i]), fabsf(x0[4 + i])));
           m1v = fmaxf(m1v, fmaxf(fabsf(x1[i]), fabsf(x1[4 + i])));
         }
+        if (mu_ptr != nullptr) {
+          const float4 m_lo = __ldg(reinterpret_cast<const float4*>(mu_ptr + c_lo));
+          const float4 m_hi = __ldg(reinterpret_cast<const float4*>(mu_ptr + c_hi));
+          q_dot_mu[0] += x0[0] * m_lo.x + x0[1] * m_lo.y + x0[2] * m_lo.z + x0[3] * m_lo.w +
+                         x0[4] * m_hi.x + x0[5] * m_hi.y + x0[6] * m_hi.z + x0[7] * m_hi.w;
+          q_dot_mu[1] += x1[0] * m_lo.x + x1[1] * m_lo.y + x1[2] * m_lo.z + x1[3] * m_lo.w +
+                         x1[4] * m_hi.x + x1[5] * m_hi.y + x1[6] * m_hi.z + x1[7] * m_hi.w;
+        }
         m0v = fmaxf(m0v, __shfl_xor_sync(0xffffffffu, m0v, 1));
         m0v = fmaxf(m0v, __shfl_xor_sync(0xffffffffu, m0v, 2));
         m1v = fmaxf(m1v, __shfl_xor_sync(0xffffffffu, m1v, 1));
@@ -349,6 +649,12 @@ __global__ void __launch_bounds__(256, 1) prefill_fwd_mx(const MxParams p) {
         qa_mx[kk][1] = pack_e4m3x4(x1[0] * inv1, x1[1] * inv1, x1[2] * inv1, x1[3] * inv1);
         qa_mx[kk][2] = pack_e4m3x4(x0[4] * inv0, x0[5] * inv0, x0[6] * inv0, x0[7] * inv0);
         qa_mx[kk][3] = pack_e4m3x4(x1[4] * inv1, x1[5] * inv1, x1[6] * inv1, x1[7] * inv1);
+      }
+      if (mu_ptr != nullptr) {
+        q_dot_mu[0] += __shfl_xor_sync(0xffffffffu, q_dot_mu[0], 1);
+        q_dot_mu[0] += __shfl_xor_sync(0xffffffffu, q_dot_mu[0], 2);
+        q_dot_mu[1] += __shfl_xor_sync(0xffffffffu, q_dot_mu[1], 1);
+        q_dot_mu[1] += __shfl_xor_sync(0xffffffffu, q_dot_mu[1], 2);
       }
     }
     const __nv_bfloat16* rr0 = p.r + t0 * p.r_st + static_cast<long long>(head) * p.r_sh;
@@ -678,7 +984,8 @@ __global__ void __launch_bounds__(256, 1) prefill_fwd_mx(const MxParams p) {
     if (row < sq) {
       const bool ok = l > 0.f && l == l;
       const float inv = ok ? 1.f / l : 0.f;
-      const float lse_v = ok ? mrow[h] * kLn2 + logf(l) : -INFINITY;
+      const float lse_shift = kMXQK ? (q_dot_mu[h] * p.scale) : 0.f;
+      const float lse_v = ok ? mrow[h] * kLn2 + logf(l) + lse_shift : -INFINITY;
       const long long t = start + row;
       if constexpr (kGate) {
         const float sink_v = __bfloat162float(p.sink[t * p.s_st + head]);

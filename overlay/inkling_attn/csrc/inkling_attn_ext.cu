@@ -28,6 +28,69 @@ using inkling_attn::Params;
 
 bool aligned(const void* p, size_t n) { return reinterpret_cast<uintptr_t>(p) % n == 0; }
 
+inkling_attn::PackedKVView parse_packed_kv(const std::vector<torch::Tensor>& planes, const torch::Device& dev) {
+  TORCH_CHECK(planes.size() == 8, "inkling_attn: invalid packed KV cache");
+  const auto& sm = planes[0];
+  TORCH_CHECK(sm.dim() == 5 && sm.size(1) == 2 && sm.size(2) == 128 && sm.size(4) == 128,
+              "inkling_attn: invalid packed SM plane");
+  const int64_t num_pages = sm.size(0);
+  const int64_t hkv = sm.size(3);
+  TORCH_CHECK(num_pages > 0 && num_pages < (int64_t(1) << 31) && hkv > 0,
+              "inkling_attn: invalid packed KV page count or heads");
+  const std::vector<int64_t> inner_shapes[] = {
+      {2, 128, hkv, 128}, {2, 128, hkv, 64}, {hkv, 2, 64}, {hkv, 2, 5},
+      {hkv, 2}, {1}, {2, 128, hkv, 128}, {128, 128},
+  };
+  for (int i = 0; i < 8; ++i) {
+    const auto& plane = planes[i];
+    const auto dtype = i < 2 ? at::kByte : i < 6 ? at::kInt : at::kShort;
+    TORCH_CHECK(plane.device() == dev && plane.scalar_type() == dtype && plane.dim() > 0 &&
+                    plane.sizes().slice(1) == at::IntArrayRef(inner_shapes[i]),
+                "inkling_attn: invalid packed KV device, dtype or shape");
+    if (i < 6) {
+      TORCH_CHECK(plane.size(0) == num_pages && plane.select(0, 0).is_contiguous() &&
+                      plane.stride(0) * plane.element_size() == planes[0].stride(0),
+                  "inkling_attn: packed planes must share a page stride");
+    } else {
+      TORCH_CHECK(plane.is_contiguous() && plane.size(0) < (int64_t(1) << 31),
+                  "inkling_attn: invalid packed side arena layout");
+    }
+  }
+  inkling_attn::PackedKVView pv{};
+  pv.sm = planes[0].data_ptr<uint8_t>();
+  pv.ex = planes[1].data_ptr<uint8_t>();
+  pv.esc = planes[2].data_ptr<int>();
+  pv.off = planes[3].data_ptr<int>();
+  pv.overflow_ref = planes[4].data_ptr<int>();
+  pv.flags = planes[5].data_ptr<int>();
+  pv.staging = reinterpret_cast<const uint16_t*>(planes[6].data_ptr<int16_t>());
+  pv.overflow = reinterpret_cast<const uint16_t*>(planes[7].data_ptr<int16_t>());
+  pv.packed_stride = planes[0].stride(0);
+  pv.kv_heads = static_cast<int>(hkv);
+  pv.stage_slots = static_cast<int>(planes[6].size(0));
+  pv.overflow_slots = static_cast<int>(planes[7].size(0));
+  pv.num_pages = static_cast<int>(num_pages);
+  return pv;
+}
+
+void pack_proj_only(const torch::Tensor& proj, const torch::Tensor& projp_buf) {
+  TORCH_CHECK(proj.is_cuda() && proj.scalar_type() == at::kBFloat16 && proj.dim() == 2 &&
+                  proj.size(0) == inkling_attn::kDRel && proj.is_contiguous() && proj.size(1) > 0,
+              "inkling_attn: proj must be a contiguous CUDA bf16 [16, rel_extent]");
+  TORCH_CHECK(projp_buf.is_cuda() && projp_buf.device() == proj.device() && projp_buf.scalar_type() == at::kBFloat16 &&
+                  projp_buf.is_contiguous() && projp_buf.numel() == (proj.size(1) + 1) * inkling_attn::kDRel &&
+                  aligned(projp_buf.data_ptr(), 16),
+              "inkling_attn: projp buffer must be a contiguous 16-byte aligned bf16 [(rel_extent + 1) * 16]");
+  const c10::cuda::CUDAGuard guard(proj.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const int n = static_cast<int>(projp_buf.numel());
+  inkling_attn::pack_proj<<<(n + 255) / 256, 256, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(proj.data_ptr()),
+      reinterpret_cast<__nv_bfloat16*>(projp_buf.data_ptr()),
+      static_cast<int>(proj.size(1)));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // Gated launches: the kernel writes y only for rows < cu_q[n_req]; the rows after it (bucket padding of a captured
 // prefill graph) are zeroed here on the device, so a smaller replay never leaves an earlier replay's rows in y.
 __global__ void zero_tail_rows(__nv_bfloat16* y, long long y_st, int cols, const int* cu_q, int n_req, int rows) {
@@ -95,7 +158,7 @@ void fwd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
          const c10::optional<torch::Tensor>& projp_buf, int64_t warps,
          const c10::optional<std::vector<torch::Tensor>>& packed_kv, int64_t w8_from_keys,
          const c10::optional<torch::Tensor>& gate, const c10::optional<torch::Tensor>& sinks,
-         const c10::optional<torch::Tensor>& y, bool zero_tail) {
+         const c10::optional<torch::Tensor>& y, bool zero_tail, bool projp_ready) {
   TORCH_CHECK(warps == 4 || warps == 8, "inkling_attn: warps must be 4 or 8");
   TORCH_CHECK(w8_from_keys >= 0 && w8_from_keys < (int64_t(1) << 31), "inkling_attn: w8_from_keys out of range");
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kBFloat16 && q.dim() == 3 && q.size(2) == inkling_attn::kD &&
@@ -167,38 +230,19 @@ void fwd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
   p.q_st = q.stride(0);
   p.q_sh = q.stride(1);
   if (packed_kv) {
-    const auto& planes = *packed_kv;
-    const std::vector<int64_t> inner_shapes[] = {
-        {2, 128, hkv, 128}, {2, 128, hkv, 64}, {hkv, 2, 64}, {hkv, 2, 5},
-        {hkv, 2}, {1}, {2, 128, hkv, 128}, {128, 128},
-    };
-    for (int i = 0; i < 8; ++i) {
-      const auto& plane = planes[i];
-      const auto dtype = i < 2 ? at::kByte : i < 6 ? at::kInt : at::kShort;
-      TORCH_CHECK(plane.device() == q.device() && plane.scalar_type() == dtype && plane.dim() > 0 &&
-                      plane.sizes().slice(1) == at::IntArrayRef(inner_shapes[i]),
-                  "inkling_attn: invalid packed KV device, dtype or shape");
-      if (i < 6) {
-        TORCH_CHECK(plane.size(0) == num_pages && plane.select(0, 0).is_contiguous() &&
-                        plane.stride(0) * plane.element_size() == planes[0].stride(0),
-                    "inkling_attn: packed planes must share a page stride");
-      } else {
-        TORCH_CHECK(plane.is_contiguous() && plane.size(0) < (int64_t(1) << 31),
-                    "inkling_attn: invalid packed side arena layout");
-      }
-    }
-    p.sm = planes[0].data_ptr<uint8_t>();
-    p.ex = planes[1].data_ptr<uint8_t>();
-    p.esc = planes[2].data_ptr<int>();
-    p.off = planes[3].data_ptr<int>();
-    p.overflow_ref = planes[4].data_ptr<int>();
-    p.flags = planes[5].data_ptr<int>();
-    p.staging = reinterpret_cast<const uint16_t*>(planes[6].data_ptr<int16_t>());
-    p.overflow = reinterpret_cast<const uint16_t*>(planes[7].data_ptr<int16_t>());
-    p.packed_stride = planes[0].stride(0);
-    p.kv_heads = static_cast<int>(hkv);
-    p.stage_slots = static_cast<int>(planes[6].size(0));
-    p.overflow_slots = static_cast<int>(planes[7].size(0));
+    const auto pv = parse_packed_kv(*packed_kv, q.device());
+    p.sm = pv.sm;
+    p.ex = pv.ex;
+    p.esc = pv.esc;
+    p.off = pv.off;
+    p.overflow_ref = pv.overflow_ref;
+    p.flags = pv.flags;
+    p.staging = pv.staging;
+    p.overflow = pv.overflow;
+    p.packed_stride = pv.packed_stride;
+    p.kv_heads = pv.kv_heads;
+    p.stage_slots = pv.stage_slots;
+    p.overflow_slots = pv.overflow_slots;
   } else {
     p.k = reinterpret_cast<const __nv_bfloat16*>(k.data_ptr());
     p.k_sp = k.stride(0);
@@ -290,10 +334,12 @@ void fwd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
     const auto pr0 = reinterpret_cast<uintptr_t>(proj.data_ptr()), pr1 = pr0 + proj.numel() * 2;
     TORCH_CHECK(pb1 <= pr0 || pr1 <= pb0, "inkling_attn: projp buffer overlaps proj");
     p.projp = reinterpret_cast<const __nv_bfloat16*>(pb.data_ptr());
-    const int n = static_cast<int>(pb.numel());
-    inkling_attn::pack_proj<<<(n + 255) / 256, 256, 0, stream>>>(p.proj, reinterpret_cast<__nv_bfloat16*>(pb.data_ptr()),
-                                                                 p.rel_extent);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (!projp_ready) {
+      const int n = static_cast<int>(pb.numel());
+      inkling_attn::pack_proj<<<(n + 255) / 256, 256, 0, stream>>>(p.proj, reinterpret_cast<__nv_bfloat16*>(pb.data_ptr()),
+                                                                   p.rel_extent);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
   }
   const dim3 blocks(static_cast<unsigned>(grid));
   if (gated && zero_tail) {  // zero_tail=false: a second launch into the same y (it must not clear the first's rows)
@@ -343,13 +389,15 @@ void fwd_mx(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor&
             const torch::Tensor& out, const torch::Tensor& lse, double scale, const torch::Tensor& projp_buf,
             const torch::Tensor& v_fp8, const torch::Tensor& v_sf,
             const c10::optional<torch::Tensor>& k_fp8, const c10::optional<torch::Tensor>& k_sf,
+            const c10::optional<torch::Tensor>& k_mean,
             const c10::optional<torch::Tensor>& gate, const c10::optional<torch::Tensor>& sinks,
-            const c10::optional<torch::Tensor>& y, bool zero_tail) {
+            const c10::optional<torch::Tensor>& y, bool zero_tail, bool projp_ready) {
   const int64_t T = q.size(0), H = q.size(1);
   const int64_t num_pages = k.size(0), page_size = k.size(1), hkv = k.size(2);
   const int64_t n_req = cu_q.numel() - 1;
   const bool gated = gate.has_value();
   const bool mx_qk = k_fp8.has_value() && k_sf.has_value();
+  const bool smooth_k = mx_qk && k_mean.has_value();
   if (T == 0 || (n_req == 0 && !gated)) return;
   if (gated && n_req == 0) {
     if (zero_tail) y->zero_();
@@ -359,12 +407,14 @@ void fwd_mx(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor&
   const c10::cuda::CUDAGuard guard(q.device());
   const auto stream = at::cuda::getCurrentCUDAStream();
 
-  const int n_proj = static_cast<int>(projp_buf.numel());
-  inkling_attn::pack_proj<<<(n_proj + 255) / 256, 256, 0, stream>>>(
-      reinterpret_cast<const __nv_bfloat16*>(proj.data_ptr()),
-      reinterpret_cast<__nv_bfloat16*>(projp_buf.data_ptr()),
-      static_cast<int>(proj.size(1)));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (!projp_ready) {
+    const int n_proj = static_cast<int>(projp_buf.numel());
+    inkling_attn::pack_proj<<<(n_proj + 255) / 256, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(proj.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(projp_buf.data_ptr()),
+        static_cast<int>(proj.size(1)));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
 
   const int max_v_blocks = static_cast<int>(std::min<int64_t>(num_pages * (page_size >> 5) * hkv, 3008));
   inkling_attn_mx::quantize_active_v_mxfp8<<<max_v_blocks, 128, 0, stream>>>(
@@ -374,13 +424,28 @@ void fwd_mx(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor&
       static_cast<int>(page_size), static_cast<int>(hkv), v_fp8.data_ptr<uint8_t>(), v_sf.data_ptr<uint8_t>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
+  float* k_mean_ptr = nullptr;
   if (mx_qk) {
+    if (smooth_k) {
+      TORCH_CHECK(k_mean->is_cuda() && k_mean->device() == q.device() && k_mean->scalar_type() == at::kFloat &&
+                      k_mean->is_contiguous() && k_mean->numel() >= hkv * inkling_attn::kD &&
+                      aligned(k_mean->data_ptr(), 16),
+                  "inkling_attn: k_mean must be a 16-byte aligned CUDA fp32 [hkv, 128] buffer");
+      k_mean_ptr = k_mean->data_ptr<float>();
+      inkling_attn_mx::compute_k_mean_bf16<<<static_cast<unsigned>(hkv), dim3(128, 4), 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(k.data_ptr()), k.stride(0), k.stride(1), k.stride(2),
+          page_table.data_ptr<int>(), page_table.stride(0), cu_q.data_ptr<int>(), seq_k.data_ptr<int>(),
+          static_cast<int>(n_req), static_cast<int>(page_table.size(1)), static_cast<int>(num_pages),
+          static_cast<int>(page_size), static_cast<int>(hkv), k_mean_ptr);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
     const int max_k_blocks = static_cast<int>(std::min<int64_t>(num_pages * page_size * hkv, 3008));
     inkling_attn_mx::quantize_active_k_mxfp8<<<max_k_blocks, 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(k.data_ptr()), k.stride(0), k.stride(1), k.stride(2),
         page_table.data_ptr<int>(), page_table.stride(0), cu_q.data_ptr<int>(), seq_k.data_ptr<int>(),
         static_cast<int>(n_req), static_cast<int>(page_table.size(1)), static_cast<int>(num_pages),
-        static_cast<int>(page_size), static_cast<int>(hkv), k_fp8->data_ptr<uint8_t>(), k_sf->data_ptr<uint8_t>());
+        static_cast<int>(page_size), static_cast<int>(hkv), k_mean_ptr,
+        k_fp8->data_ptr<uint8_t>(), k_sf->data_ptr<uint8_t>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 
@@ -391,6 +456,7 @@ void fwd_mx(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor&
   p.k_sp = k.stride(0); p.k_ss = k.stride(1); p.k_sh = k.stride(2);
   p.k_fp8 = mx_qk ? k_fp8->data_ptr<uint8_t>() : nullptr;
   p.k_sf = mx_qk ? k_sf->data_ptr<uint8_t>() : nullptr;
+  p.k_mean = k_mean_ptr;
   p.v_fp8 = v_fp8.data_ptr<uint8_t>();
   p.v_sf = v_sf.data_ptr<uint8_t>();
   p.page_table = page_table.data_ptr<int>(); p.pt_s = page_table.stride(0);
@@ -430,20 +496,170 @@ void fwd_mx(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor&
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Direct kv12s -> MXFP8 prefill attention (skips BF16 V scratch round-trip completely;
+// when mx_qk is active, skips BF16 K scratch round-trip completely too).
+void fwd_mx_packed(const torch::Tensor& q, const std::vector<torch::Tensor>& packed_kv,
+                   const torch::Tensor& ids, const torch::Tensor& ends, int64_t num_dst,
+                   const c10::optional<torch::Tensor>& k_bf16, const torch::Tensor& local_page_table,
+                   const torch::Tensor& cu_q, const torch::Tensor& seq_k, const torch::Tensor& r,
+                   const torch::Tensor& proj, const torch::Tensor& out, const torch::Tensor& lse, double scale,
+                   const torch::Tensor& projp_buf, const torch::Tensor& v_fp8, const torch::Tensor& v_sf,
+                   const c10::optional<torch::Tensor>& k_fp8, const c10::optional<torch::Tensor>& k_sf,
+                   const c10::optional<torch::Tensor>& k_mean,
+                   const c10::optional<torch::Tensor>& gate, const c10::optional<torch::Tensor>& sinks,
+                   const c10::optional<torch::Tensor>& y, bool zero_tail, bool projp_ready) {
+  const int64_t T = q.size(0), H = q.size(1);
+  const int64_t n_req = cu_q.numel() - 1;
+  const bool gated = gate.has_value();
+  const bool mx_qk = k_fp8.has_value() && k_sf.has_value();
+  const bool smooth_k = mx_qk && k_mean.has_value();
+  if (T == 0 || (n_req == 0 && !gated)) return;
+  if (gated && n_req == 0) {
+    if (zero_tail) y->zero_();
+    return;
+  }
+
+  const auto pv = parse_packed_kv(packed_kv, q.device());
+  const int64_t hkv = pv.kv_heads;
+  TORCH_CHECK(H > 0 && H % hkv == 0, "inkling_attn: q heads must be a multiple of kv heads");
+  TORCH_CHECK(num_dst >= 0 && num_dst <= ids.size(0) && num_dst <= ends.size(0) && num_dst <= v_fp8.size(0) &&
+                  num_dst <= v_sf.size(0),
+              "inkling_attn: invalid num_dst for fwd_mx_packed");
+  TORCH_CHECK(ids.is_cuda() && ends.is_cuda() && ids.device() == q.device() && ends.device() == q.device() &&
+                  ids.scalar_type() == at::kInt && ends.scalar_type() == at::kInt &&
+                  ids.is_contiguous() && ends.is_contiguous(),
+              "inkling_attn: ids/ends must be contiguous CUDA int32");
+  if (!mx_qk) {
+    TORCH_CHECK(k_bf16.has_value() && k_bf16->is_cuda() && k_bf16->device() == q.device() &&
+                    k_bf16->scalar_type() == at::kBFloat16 && k_bf16->dim() == 4 &&
+                    k_bf16->size(0) >= num_dst && k_bf16->size(1) == 128 && k_bf16->size(2) == hkv &&
+                    k_bf16->size(3) == inkling_attn::kD && k_bf16->stride(3) == 1 &&
+                    k_bf16->stride(0) % 8 == 0 && k_bf16->stride(1) % 8 == 0 && k_bf16->stride(2) % 8 == 0 &&
+                    aligned(k_bf16->data_ptr(), 16),
+                "inkling_attn: invalid k_bf16 scratch buffer for fwd_mx_packed");
+  } else {
+    TORCH_CHECK(k_fp8->size(0) >= num_dst && k_sf->size(0) >= num_dst,
+                "inkling_attn: k_fp8/k_sf buffers too small for num_dst");
+  }
+
+  const c10::cuda::CUDAGuard guard(q.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+
+  if (!projp_ready) {
+    const int n_proj = static_cast<int>(projp_buf.numel());
+    inkling_attn::pack_proj<<<(n_proj + 255) / 256, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(proj.data_ptr()),
+        reinterpret_cast<__nv_bfloat16*>(projp_buf.data_ptr()),
+        static_cast<int>(proj.size(1)));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+
+  float* k_mean_ptr = nullptr;
+  if (num_dst > 0) {
+    const dim3 g_unpack(static_cast<unsigned>(num_dst), static_cast<unsigned>(hkv), 4u);
+    inkling_attn_mx::unpack_kv12s_v_mxfp8<<<g_unpack, 128, 0, stream>>>(
+        pv, ids.data_ptr<int>(), ends.data_ptr<int>(), v_fp8.data_ptr<uint8_t>(), v_sf.data_ptr<uint8_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    if (!mx_qk) {
+      inkling_attn_mx::unpack_kv12s_k_bf16<<<g_unpack, 128, 0, stream>>>(
+          pv, ids.data_ptr<int>(), ends.data_ptr<int>(),
+          reinterpret_cast<__nv_bfloat16*>(k_bf16->data_ptr()),
+          k_bf16->stride(0), k_bf16->stride(1), k_bf16->stride(2));
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else {
+      if (smooth_k) {
+        TORCH_CHECK(k_mean->is_cuda() && k_mean->device() == q.device() && k_mean->scalar_type() == at::kFloat &&
+                        k_mean->is_contiguous() && k_mean->numel() >= hkv * inkling_attn::kD &&
+                        aligned(k_mean->data_ptr(), 16),
+                    "inkling_attn: k_mean must be a 16-byte aligned CUDA fp32 [hkv, 128] buffer");
+        k_mean_ptr = k_mean->data_ptr<float>();
+        inkling_attn_mx::compute_k_mean_kv12s<<<static_cast<unsigned>(hkv), 128, 0, stream>>>(
+            pv, ids.data_ptr<int>(), ends.data_ptr<int>(), static_cast<int>(num_dst), k_mean_ptr);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      }
+      inkling_attn_mx::unpack_kv12s_k_mxfp8<<<g_unpack, 128, 0, stream>>>(
+          pv, ids.data_ptr<int>(), ends.data_ptr<int>(), k_mean_ptr,
+          k_fp8->data_ptr<uint8_t>(), k_sf->data_ptr<uint8_t>());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+  }
+
+  inkling_attn_mx::MxParams p{};
+  p.q = reinterpret_cast<const __nv_bfloat16*>(q.data_ptr());
+  p.q_st = q.stride(0); p.q_sh = q.stride(1);
+  if (!mx_qk) {
+    p.k_bf16 = reinterpret_cast<const __nv_bfloat16*>(k_bf16->data_ptr());
+    p.k_sp = k_bf16->stride(0); p.k_ss = k_bf16->stride(1); p.k_sh = k_bf16->stride(2);
+  }
+  p.k_fp8 = mx_qk ? k_fp8->data_ptr<uint8_t>() : nullptr;
+  p.k_sf = mx_qk ? k_sf->data_ptr<uint8_t>() : nullptr;
+  p.k_mean = k_mean_ptr;
+  p.v_fp8 = v_fp8.data_ptr<uint8_t>();
+  p.v_sf = v_sf.data_ptr<uint8_t>();
+  p.page_table = local_page_table.data_ptr<int>(); p.pt_s = local_page_table.stride(0);
+  p.cu_q = cu_q.data_ptr<int>(); p.seq_k = seq_k.data_ptr<int>();
+  p.n_req = static_cast<int>(n_req);
+  p.r = reinterpret_cast<const __nv_bfloat16*>(r.data_ptr());
+  p.r_st = r.stride(0); p.r_sh = r.stride(1);
+  p.projp = reinterpret_cast<const __nv_bfloat16*>(projp_buf.data_ptr());
+  p.rel_extent = static_cast<int>(proj.size(1));
+  p.out = out.data_ptr<float>(); p.o_st = out.stride(0); p.o_sh = out.stride(1);
+  p.lse = lse.data_ptr<float>(); p.lse_sh = lse.stride(0);
+  p.heads = static_cast<int>(H); p.hkv = static_cast<int>(hkv); p.group = static_cast<int>(H / hkv);
+  p.page_size = 128; p.total_q = static_cast<int>(T);
+  p.pt_cols = static_cast<int>(local_page_table.size(1)); p.num_pages = static_cast<int>(num_dst);
+  p.scale = static_cast<float>(scale);
+
+  if (gated) {
+    p.gate = reinterpret_cast<const __nv_bfloat16*>(gate->data_ptr()); p.g_st = gate->stride(0);
+    p.sink = reinterpret_cast<const __nv_bfloat16*>(sinks->data_ptr()); p.s_st = sinks->stride(0);
+    p.y = reinterpret_cast<__nv_bfloat16*>(y->data_ptr()); p.y_st = y->stride(0);
+    if (zero_tail) {
+      const int zb = static_cast<int>(std::min<int64_t>(T, 1024));
+      zero_tail_rows<<<zb, 128, 0, stream>>>(p.y, p.y_st, static_cast<int>(H * inkling_attn::kD), p.cu_q,
+                                              static_cast<int>(n_req), static_cast<int>(T));
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+  }
+
+  const dim3 blocks(static_cast<unsigned>(((T + 127) / 128 + n_req) * H));
+  if (mx_qk) {
+    if (gated) launch_mx<true, true>(p, blocks, stream);
+    else launch_mx<true, false>(p, blocks, stream);
+  } else {
+    if (gated) launch_mx<false, true>(p, blocks, stream);
+    else launch_mx<false, false>(p, blocks, stream);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("pack_proj_only", &pack_proj_only, "Pre-pack rel_logits_proj [16, rel_extent] -> projp [(rel_extent + 1) * 16]",
+        py::arg("proj"), py::arg("projp_buf"));
   m.def("fwd", &fwd, "Inkling-2-Mini prefill attention with the relative bias computed in-kernel",
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("page_table"), py::arg("cu_q"), py::arg("seq_k"),
         py::arg("r"), py::arg("proj"), py::arg("out"), py::arg("lse"), py::arg("scale"), py::arg("window_left"),
         py::arg("projp_buf") = py::none(), py::arg("warps") = 4,
         py::arg("packed_kv") = py::none(), py::arg("w8_from_keys") = 0,
         py::arg("gate") = py::none(), py::arg("sinks") = py::none(), py::arg("y") = py::none(),
-        py::arg("zero_tail") = true);
+        py::arg("zero_tail") = true, py::arg("projp_ready") = false);
   m.def("fwd_mx", &fwd_mx, "SM120 native MXFP8 global prefill attention (2a: MXFP8-PV, 2b: MXFP8-QK+PV)",
         py::arg("q"), py::arg("k"), py::arg("v"), py::arg("page_table"), py::arg("cu_q"), py::arg("seq_k"),
         py::arg("r"), py::arg("proj"), py::arg("out"), py::arg("lse"), py::arg("scale"), py::arg("projp_buf"),
         py::arg("v_fp8"), py::arg("v_sf"), py::arg("k_fp8") = py::none(), py::arg("k_sf") = py::none(),
+        py::arg("k_mean") = py::none(),
         py::arg("gate") = py::none(), py::arg("sinks") = py::none(), py::arg("y") = py::none(),
-        py::arg("zero_tail") = true);
+        py::arg("zero_tail") = true, py::arg("projp_ready") = false);
+  m.def("fwd_mx_packed", &fwd_mx_packed,
+        "SM120 direct kv12s -> MXFP8 global prefill attention (zero BF16 V round-trip)",
+        py::arg("q"), py::arg("packed_kv"), py::arg("ids"), py::arg("ends"), py::arg("num_dst"),
+        py::arg("k_bf16"), py::arg("local_page_table"), py::arg("cu_q"), py::arg("seq_k"),
+        py::arg("r"), py::arg("proj"), py::arg("out"), py::arg("lse"), py::arg("scale"), py::arg("projp_buf"),
+        py::arg("v_fp8"), py::arg("v_sf"), py::arg("k_fp8") = py::none(), py::arg("k_sf") = py::none(),
+        py::arg("k_mean") = py::none(),
+        py::arg("gate") = py::none(), py::arg("sinks") = py::none(), py::arg("y") = py::none(),
+        py::arg("zero_tail") = true, py::arg("projp_ready") = false);
 }

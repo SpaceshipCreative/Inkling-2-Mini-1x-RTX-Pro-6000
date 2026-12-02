@@ -24,6 +24,7 @@ class Settings:
     stacked_max_m = 16  # rows per source of a stacked qkvr call taken by pico (<= MAX_ROWS)
     wk = 16  # warps along K per CTA (pico's GemvCfg.wk; the probe's setting)
     pdl = True  # launch with programmatic stream serialization (as the probe did)
+    wo_mt = 0  # 0 = auto (mt=1 when N/16 < SMs <= N/8, e.g. wo_ud N=2304 -> 288 CTAs on 188 SMs), 1, or 2
     stack1 = False  # `stack1`: stacked calls of more than 16 rows read the one coded qkvr once (range kernels, no kv pack)
     stack1_kv_mt = 1  # n-tiles of 8 rows per warp in the stack1 k/v range call (2 needs k/v bounds that are multiples of 16)
     stack1_fuse = False  # stack1 at M <= 8 rows a source: the q and the k/v range in one launch (gemv_stacked)
@@ -49,9 +50,30 @@ def _warn_once(key, msg):
             LOG(msg)
 
 
-def choose_mt(n):
-    """n-tiles of 8 rows per warp: 2 when N allows (wo, head; the probe's choice), else 1 (qkvr's 8600)."""
-    return 2 if n % 16 == 0 else 1
+_SM_COUNT = [None]
+
+
+def _sm_count():
+    if _SM_COUNT[0] is None:
+        if torch.cuda.is_available():
+            _SM_COUNT[0] = int(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
+        else:
+            _SM_COUNT[0] = 48
+    return _SM_COUNT[0]
+
+
+def choose_mt(n, label=""):
+    """n-tiles of 8 rows per warp: 1 when N % 16 != 0 (qkvr 8600), or for narrow matrices like wo_ud (N=2304)
+    where mt=2 leaves SMs idle (144 CTAs on 188 SMs) while mt=1 saturates all SMs (288 CTAs, bit-identical)."""
+    if n % 16 != 0:
+        return 1
+    if SET.wo_mt in (1, 2) and "wo_ud" in label:
+        return SET.wo_mt
+    if SET.wo_mt == 0:
+        sms = _sm_count()
+        if (n // 16) < sms <= (n // 8):
+            return 1
+    return 2
 
 
 def shape_reason(n, k, wk=None):
@@ -73,7 +95,7 @@ class Pack:
 
     def __init__(self, buf, n, k, raw_tiles, tiles, wptr, label):
         self.buf, self.n, self.k = buf, n, k
-        self.mt = choose_mt(n)
+        self.mt = choose_mt(n, label)
         self.raw_tiles, self.tiles, self.wptr, self.label = raw_tiles, tiles, wptr, label
 
     @property

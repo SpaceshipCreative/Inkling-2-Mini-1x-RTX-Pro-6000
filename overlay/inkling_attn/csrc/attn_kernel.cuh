@@ -24,6 +24,8 @@
 #include <cuda_bf16.h>
 #include <cstdint>
 
+#include "kv12s_unpack.cuh"
+
 namespace inkling_attn {
 
 constexpr int kD = 128;          // head dim
@@ -152,54 +154,10 @@ __global__ void pack_proj(const __nv_bfloat16* __restrict__ proj, __nv_bfloat16*
 
 // Eight BF16 words for one swizzled shared-memory vector. No FP conversion.
 __device__ __forceinline__ uint4 packed_vector(const Params& p, int page, int kind,
-                                              int head, int row, int dim, bool valid) {
-  const uint4 zero = make_uint4(0, 0, 0, 0);
-  if (!valid || page <= 0 || page >= p.num_pages) return zero;
-  const long long start = static_cast<long long>(page) * p.packed_stride;
-  const int flag = p.flags[start / sizeof(int)];
-  if (flag <= 0) return zero;
-  const int element = ((kind * 128 + row) * p.kv_heads + head) * kD + dim;
-  if (flag >= 2) {
-    // The low byte stores valid rows plus one. The high bits store the slot.
-    const int slot = flag >> 8;
-    const int count = (flag & 255) - 1;
-    if (slot >= p.stage_slots || row >= count || count > 128) return zero;
-    const auto* src = p.staging + static_cast<long long>(slot) * 2 * 128 * p.kv_heads * kD;
-    return *reinterpret_cast<const uint4*>(src + element);
-  }
-  const int lane = head * 2 + kind;
-  const int ref = p.overflow_ref[start / sizeof(int) + lane];
-  if (ref) {
-    if (ref < 0 || ref > p.overflow_slots) return zero;
-    const auto* src = p.overflow + static_cast<long long>(ref - 1) * 128 * kD;
-    return *reinterpret_cast<const uint4*>(src + row * kD + dim);
-  }
-  const auto sm = *reinterpret_cast<const uint2*>(p.sm + start + element);
-  const uint32_t ex = *reinterpret_cast<const uint32_t*>(p.ex + start + element / 2);
-  uint32_t words[4] = {};
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const uint32_t bits = ((i < 4 ? sm.x : sm.y) >> (8 * (i & 3))) & 255;
-    const uint32_t code = (ex >> (4 * i)) & 15;
-    const uint32_t exponent = code == 15 ? 0 : code + 116;
-    const uint32_t word = ((bits & 128) << 8) | (exponent << 7) | (bits & 127);
-    words[i / 2] |= word << (16 * (i & 1));
-  }
-  if (((ex & (ex >> 1) & (ex >> 2) & (ex >> 3)) & 0x11111111u) != 0) {
-    const int* offsets = p.off + start / sizeof(int) + lane * 5 + row / 32;
-    const int* entries = p.esc + start / sizeof(int) + lane * 64;
-    const int begin = offsets[0], end = offsets[1];
-    const int limit = begin >= 0 && end >= begin && end <= 64 ? end : begin;
-    for (int i = begin; i < limit; ++i) {
-      const unsigned entry = entries[i];
-      const int column = (entry >> 16) & 127;
-      if (((entry >> 23) & 127) == row && column >= dim && column < dim + 8) {
-        const int index = column - dim, shift = (index & 1) * 16;
-        words[index / 2] = (words[index / 2] & ~(0xffffu << shift)) | ((entry & 0xffffu) << shift);
-      }
-    }
-  }
-  return make_uint4(words[0], words[1], words[2], words[3]);
+                                               int head, int row, int dim, bool valid) {
+  const PackedKVView pv{p.sm, p.ex, p.esc, p.off, p.overflow_ref, p.flags, p.staging, p.overflow,
+                        p.packed_stride, p.kv_heads, p.stage_slots, p.overflow_slots, p.num_pages};
+  return unpack_kv12s_vec8(pv, page, kind, head, row, dim, valid);
 }
 
 // kW warps x 16 query rows a CTA (BM = 16 kW): 4 warps -> 2 CTAs / SM, 8 warps -> 1 CTA / SM (half the K/V
@@ -346,9 +304,8 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
     if (active) {
 #pragma unroll
       for (int i = 0; i < 8; ++i) s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0.f;
-      // S = Q K^T
-      if constexpr (!kLocal) {
-        // SM120 software-pipelined ldsm_x4 + mma.sync
+      // S = Q K^T (SM120 software-pipelined ldsm_x4 + mma.sync for both global and sliding-window layers)
+      {
         const int k_row_base = 8 * (lane >> 4) + (lane & 7);
         const int k_ch_bit = (lane >> 3) & 1;
         uint32_t b0, b1, b2, b3, nb0, nb1, nb2, nb3;
@@ -367,19 +324,6 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
             mma(s[2 * np], qa[kk], b0, b1);
             mma(s[2 * np + 1], qa[kk], b2, b3);
             b0 = nb0; b1 = nb1; b2 = nb2; b3 = nb3;
-          }
-        }
-      } else {
-#pragma unroll
-        for (int kk = 0; kk < 8; ++kk) {
-#pragma unroll
-          for (int np = 0; np < 4; ++np) {
-            const int key = 8 * (2 * np + (lane >> 4)) + (lane & 7);
-            const int chunk = 2 * kk + ((lane >> 3) & 1);
-            uint32_t b0, b1, b2, b3;
-            ldsm_x4(b0, b1, b2, b3, smem_u32(sK + key * kD + ((chunk ^ (key & 7)) * 8)));
-            mma(s[2 * np], qa[kk], b0, b1);
-            mma(s[2 * np + 1], qa[kk], b2, b3);
           }
         }
       }
@@ -425,22 +369,9 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
             const uint32_t w = *reinterpret_cast<const uint32_t*>(tw + a * kTStride + s1);
             const float b_e0 = __uint_as_float(w & 0xffff0000u);  // column c   -> key n0 + 8nt + 2qd
             const float b_e1 = __uint_as_float(w << 16);          // column c-1 -> key n0 + 8nt + 2qd + 1
-            if constexpr (!kLocal) {
-              s[nt][2 * h] = fmaf(s[nt][2 * h], scale_log2e, b_e0 * kLog2e);
-              s[nt][2 * h + 1] = fmaf(s[nt][2 * h + 1], scale_log2e, b_e1 * kLog2e);
-            } else {
-              s[nt][2 * h] = fmaf(s[nt][2 * h], p.scale, b_e0);
-              s[nt][2 * h + 1] = fmaf(s[nt][2 * h + 1], p.scale, b_e1);
-            }
+            s[nt][2 * h] = fmaf(s[nt][2 * h], scale_log2e, b_e0 * kLog2e);
+            s[nt][2 * h + 1] = fmaf(s[nt][2 * h + 1], scale_log2e, b_e1 * kLog2e);
           }
-        }
-      } else if constexpr (kLocal) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          s[i][0] *= p.scale;
-          s[i][1] *= p.scale;
-          s[i][2] *= p.scale;
-          s[i][3] *= p.scale;
         }
       }
       // mask: causal diagonal, window left edge (rows past sq see zero-filled keys and are never stored)
@@ -457,74 +388,8 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
           }
         }
       }
-      // online softmax: global layers keep mrow in log2 units (scale-folded fmaf + warp skip on alpha==1)
-      if constexpr (!kLocal) {
-        if (has_bias) {
-#pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            float mx = -INFINITY;
-#pragma unroll
-            for (int nt = 0; nt < 8; ++nt) mx = fmaxf(mx, fmaxf(s[nt][2 * h], s[nt][2 * h + 1]));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-            const float mnew = fmaxf(mrow[h], mx);
-            const float muse = mnew == -INFINITY ? 0.f : mnew;
-            if (__any_sync(0xffffffffu, mnew > mrow[h])) {
-              const float alpha = ex2(mrow[h] - muse);
-              lrow[h] *= alpha;
-#pragma unroll
-              for (int dn = 0; dn < 16; ++dn) {
-                o[dn][2 * h] *= alpha;
-                o[dn][2 * h + 1] *= alpha;
-              }
-            }
-            mrow[h] = mnew;
-            float sum = 0.f;
-#pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-              const float p0 = ex2(s[nt][2 * h] - muse);
-              const float p1 = ex2(s[nt][2 * h + 1] - muse);
-              s[nt][2 * h] = p0;
-              s[nt][2 * h + 1] = p1;
-              sum += p0 + p1;
-            }
-            lrow[h] += sum;
-          }
-        } else {
-#pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            float mx_raw = -INFINITY;
-#pragma unroll
-            for (int nt = 0; nt < 8; ++nt) mx_raw = fmaxf(mx_raw, fmaxf(s[nt][2 * h], s[nt][2 * h + 1]));
-            mx_raw = fmaxf(mx_raw, __shfl_xor_sync(0xffffffffu, mx_raw, 1));
-            mx_raw = fmaxf(mx_raw, __shfl_xor_sync(0xffffffffu, mx_raw, 2));
-            const float mx = mx_raw == -INFINITY ? -INFINITY : mx_raw * scale_log2e;
-            const float mnew = fmaxf(mrow[h], mx);
-            const float muse = mnew == -INFINITY ? 0.f : mnew;
-            if (__any_sync(0xffffffffu, mnew > mrow[h])) {
-              const float alpha = ex2(mrow[h] - muse);
-              lrow[h] *= alpha;
-#pragma unroll
-              for (int dn = 0; dn < 16; ++dn) {
-                o[dn][2 * h] *= alpha;
-                o[dn][2 * h + 1] *= alpha;
-              }
-            }
-            mrow[h] = mnew;
-            float sum = 0.f;
-            const float neg_muse = -muse;
-#pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-              const float p0 = ex2(fmaf(s[nt][2 * h], scale_log2e, neg_muse));
-              const float p1 = ex2(fmaf(s[nt][2 * h + 1], scale_log2e, neg_muse));
-              s[nt][2 * h] = p0;
-              s[nt][2 * h + 1] = p1;
-              sum += p0 + p1;
-            }
-            lrow[h] += sum;
-          }
-        }
-      } else {
+      // online softmax: keep mrow in log2 units (scale-folded fmaf + warp skip on alpha==1) for all layers
+      if (has_bias) {
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           float mx = -INFINITY;
@@ -534,23 +399,59 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
           mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
           const float mnew = fmaxf(mrow[h], mx);
           const float muse = mnew == -INFINITY ? 0.f : mnew;
-          const float alpha = ex2((mrow[h] - muse) * kLog2e);
+          if (__any_sync(0xffffffffu, mnew > mrow[h])) {
+            const float alpha = ex2(mrow[h] - muse);
+            lrow[h] *= alpha;
+#pragma unroll
+            for (int dn = 0; dn < 16; ++dn) {
+              o[dn][2 * h] *= alpha;
+              o[dn][2 * h + 1] *= alpha;
+            }
+          }
           mrow[h] = mnew;
           float sum = 0.f;
 #pragma unroll
           for (int nt = 0; nt < 8; ++nt) {
-            const float p0 = ex2((s[nt][2 * h] - muse) * kLog2e);
-            const float p1 = ex2((s[nt][2 * h + 1] - muse) * kLog2e);
+            const float p0 = ex2(s[nt][2 * h] - muse);
+            const float p1 = ex2(s[nt][2 * h + 1] - muse);
             s[nt][2 * h] = p0;
             s[nt][2 * h + 1] = p1;
             sum += p0 + p1;
           }
-          lrow[h] = lrow[h] * alpha + sum;
+          lrow[h] += sum;
+        }
+      } else {
 #pragma unroll
-          for (int dn = 0; dn < 16; ++dn) {
-            o[dn][2 * h] *= alpha;
-            o[dn][2 * h + 1] *= alpha;
+        for (int h = 0; h < 2; ++h) {
+          float mx_raw = -INFINITY;
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) mx_raw = fmaxf(mx_raw, fmaxf(s[nt][2 * h], s[nt][2 * h + 1]));
+          mx_raw = fmaxf(mx_raw, __shfl_xor_sync(0xffffffffu, mx_raw, 1));
+          mx_raw = fmaxf(mx_raw, __shfl_xor_sync(0xffffffffu, mx_raw, 2));
+          const float mx = mx_raw == -INFINITY ? -INFINITY : mx_raw * scale_log2e;
+          const float mnew = fmaxf(mrow[h], mx);
+          const float muse = mnew == -INFINITY ? 0.f : mnew;
+          if (__any_sync(0xffffffffu, mnew > mrow[h])) {
+            const float alpha = ex2(mrow[h] - muse);
+            lrow[h] *= alpha;
+#pragma unroll
+            for (int dn = 0; dn < 16; ++dn) {
+              o[dn][2 * h] *= alpha;
+              o[dn][2 * h + 1] *= alpha;
+            }
           }
+          mrow[h] = mnew;
+          float sum = 0.f;
+          const float neg_muse = -muse;
+#pragma unroll
+          for (int nt = 0; nt < 8; ++nt) {
+            const float p0 = ex2(fmaf(s[nt][2 * h], scale_log2e, neg_muse));
+            const float p1 = ex2(fmaf(s[nt][2 * h + 1], scale_log2e, neg_muse));
+            s[nt][2 * h] = p0;
+            s[nt][2 * h + 1] = p1;
+            sum += p0 + p1;
+          }
+          lrow[h] += sum;
         }
       }
     }
@@ -561,52 +462,31 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
     cp_commit();
 
     if (active) {
-      // O += P V
-      if constexpr (!kLocal) {
-        const int i4 = lane >> 3;
-        const int v_row_base = 8 * (i4 & 1) + (lane & 7);
-        const int v_ch_bit = i4 >> 1;
-        uint32_t v0, v1, v2, v3, nv0, nv1, nv2, nv3;
-        ldsm_x4_t(v0, v1, v2, v3, smem_u32(sV + v_row_base * kD + ((v_ch_bit ^ (v_row_base & 7)) * 8)));
+      // O += P V (software-pipelined ldsm_x4_t + mma.sync for both global and sliding-window layers)
+      const int i4 = lane >> 3;
+      const int v_row_base = 8 * (i4 & 1) + (lane & 7);
+      const int v_ch_bit = i4 >> 1;
+      uint32_t v0, v1, v2, v3, nv0, nv1, nv2, nv3;
+      ldsm_x4_t(v0, v1, v2, v3, smem_u32(sV + v_row_base * kD + ((v_ch_bit ^ (v_row_base & 7)) * 8)));
 #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-          uint32_t pa[4];
-          pa[0] = pack_bf16(s[2 * kk][0], s[2 * kk][1]);
-          pa[1] = pack_bf16(s[2 * kk][2], s[2 * kk][3]);
-          pa[2] = pack_bf16(s[2 * kk + 1][0], s[2 * kk + 1][1]);
-          pa[3] = pack_bf16(s[2 * kk + 1][2], s[2 * kk + 1][3]);
+      for (int kk = 0; kk < 4; ++kk) {
+        uint32_t pa[4];
+        pa[0] = pack_bf16(s[2 * kk][0], s[2 * kk][1]);
+        pa[1] = pack_bf16(s[2 * kk][2], s[2 * kk][3]);
+        pa[2] = pack_bf16(s[2 * kk + 1][0], s[2 * kk + 1][1]);
+        pa[3] = pack_bf16(s[2 * kk + 1][2], s[2 * kk + 1][3]);
 #pragma unroll
-          for (int dp = 0; dp < 8; ++dp) {
-            const int next_dp = (dp + 1) & 7;
-            const int next_kk = kk + (dp == 7 ? 1 : 0);
-            if (next_kk < 4) {
-              const int nkey = 16 * next_kk + v_row_base;
-              const int nchunk = 2 * next_dp + v_ch_bit;
-              ldsm_x4_t(nv0, nv1, nv2, nv3, smem_u32(sV + nkey * kD + ((nchunk ^ (nkey & 7)) * 8)));
-            }
-            mma(o[2 * dp], pa, v0, v1);
-            mma(o[2 * dp + 1], pa, v2, v3);
-            v0 = nv0; v1 = nv1; v2 = nv2; v3 = nv3;
+        for (int dp = 0; dp < 8; ++dp) {
+          const int next_dp = (dp + 1) & 7;
+          const int next_kk = kk + (dp == 7 ? 1 : 0);
+          if (next_kk < 4) {
+            const int nkey = 16 * next_kk + v_row_base;
+            const int nchunk = 2 * next_dp + v_ch_bit;
+            ldsm_x4_t(nv0, nv1, nv2, nv3, smem_u32(sV + nkey * kD + ((nchunk ^ (nkey & 7)) * 8)));
           }
-        }
-      } else {
-#pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-          uint32_t pa[4];
-          pa[0] = pack_bf16(s[2 * kk][0], s[2 * kk][1]);
-          pa[1] = pack_bf16(s[2 * kk][2], s[2 * kk][3]);
-          pa[2] = pack_bf16(s[2 * kk + 1][0], s[2 * kk + 1][1]);
-          pa[3] = pack_bf16(s[2 * kk + 1][2], s[2 * kk + 1][3]);
-#pragma unroll
-          for (int dp = 0; dp < 8; ++dp) {
-            const int i4 = lane >> 3;
-            const int key = 16 * kk + 8 * (i4 & 1) + (lane & 7);
-            const int chunk = 2 * dp + (i4 >> 1);
-            uint32_t v0, v1, v2, v3;
-            ldsm_x4_t(v0, v1, v2, v3, smem_u32(sV + key * kD + ((chunk ^ (key & 7)) * 8)));
-            mma(o[2 * dp], pa, v0, v1);
-            mma(o[2 * dp + 1], pa, v2, v3);
-          }
+          mma(o[2 * dp], pa, v0, v1);
+          mma(o[2 * dp + 1], pa, v2, v3);
+          v0 = nv0; v1 = nv1; v2 = nv2; v3 = nv3;
         }
       }
     }
@@ -642,7 +522,7 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
       const bool ok = l > 0.f && l == l;
       const float inv = ok ? 1.f / l : 0.f;
       const long long t = start + row;
-      const float m_nat = (!kLocal) ? (mrow[h] * kLn2) : mrow[h];
+      const float m_nat = mrow[h] * kLn2;
       if constexpr (kGate) {
         const float lse_v = ok ? m_nat + logf(l) : -INFINITY;
         if (qd == 0) p.lse[static_cast<long long>(head) * p.lse_sh + t] = lse_v;
