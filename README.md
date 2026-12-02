@@ -39,39 +39,38 @@ The upstream recipe targets DGX Spark (GB10, `sm_121`, ARM64, 128 GiB unified LP
 
 Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, **280 W** power cap, driver `620.73.04`, x86_64) against the original unmodified stock DSpark serving baseline (pinned image `lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de`, zero overlays, zero kernel modifications):
 
-### Serving & Decode Benchmarks vs Original Baseline
+### Serving & Decode Benchmarks vs Stock Baseline
 
-| Metric | Original Baseline (Stock DSpark, BF16 KV, 524K) | SM120 v2 Recipe (DFlash2 + `kv12s` + SM120 v2 Overlays, 1M KV) | Delta |
+| Metric | Stock Baseline | SM120 v2 Recipe | Delta |
 |---|---:|---:|---:|
-| **Lossless Global KV Capacity** | 524,288 tokens | **1,048,576 tokens** | **+100% (2.0×)** |
-| **Target SWA KV** | 52,352 tok (8.00 GiB) | **26,112 tok (4.00 GiB)** | **-4.00 GiB** |
-| **Draft KV Pool** | 2.40 GiB (scales w/ pool) | **0.22 GiB** (fixed ring) | **-2.18 GiB** |
+| **Global KV Capacity** | 524,288 tok | **1,048,576 tok** | **2.0×** |
+| **Target SWA KV** | 52,352 tok (8.0 GiB) | **26,112 tok (4.0 GiB)** | **-4.0 GiB** |
+| **Draft KV Pool** | 2.40 GiB | **0.22 GiB** | **-2.18 GiB** |
 | **Prefill CUDA Graphs** | ON (7.58 GiB @ 16K) | **ON (6.86 GiB @ 7936)** | **-0.72 GiB** |
-| **Total Inkling VRAM** | 57,488 MiB | **~66.4–68.5 GiB** (`KV12S_BF16_SCRATCH=auto` reclaims ~2.03 GiB) | +9–11 GiB for 2× KV |
-| **c1 Code Decode (`T=0`, 256 tok)** | 203.5 tok/s (TTFT 49 ms) | **333.5–365.5 tok/s** med / **422.2** peak (TTFT 44–45 ms) | **+64–80% (up to 2.07× peak)** |
-| **c1 Sampled Reasoning (`T=0.8`, 256 tok)** | 265.5 tok/s (TTFT 49 ms) | **480.9–484.1 tok/s** med / **544.8** peak (TTFT 45 ms) | **+81–82% (+105% peak)** |
-| **c1 ~10K Cold Prefill** | 14,478 tok/s (TTFT 0.699 s) | **22,050 tok/s** (TTFT **0.460 s**) | **+52.3% (1.52×)** |
-| **c1 Decode After 10K Prefill (256 tok)** | 309.9 tok/s | **329.7 tok/s** med (up to **352.9** med / **372.9** peak) | **+6–14%** |
-| **c4 Concurrent (`T=0`, 256 tok × 4)** | 478.8 agg tok/s | **710.5–739.4 agg tok/s** (`WIDE_SPLITK="qkvr=4,wo=8,head=1"` +6.0% vs auto) | **+48–54% (1.48–1.54×)** |
+| **Inkling VRAM** | 56.1 GiB | **66.8 GiB** | +10.7 GiB (2× KV) |
+| **c1 Code (`T=0`, 256 tok)** | 203.5 tok/s (49 ms) | **365.5 tok/s** (422 peak) | **+79.6% (1.80×)** |
+| **c1 Reasoning (`T=0.8`, 256 tok)** | 265.5 tok/s (49 ms) | **484.1 tok/s** (545 peak) | **+82.3% (1.82×)** |
+| **c1 ~10K Cold Prefill** | 14,478 tok/s (0.699 s) | **22,050 tok/s** (**0.460 s**) | **+52.3% (1.52×)** |
+| **c1 Decode After 10K** | 309.9 tok/s | **352.9 tok/s** (373 peak) | **+13.9%** |
+| **c4 Concurrent (`T=0`, 4×256)** | 478.8 agg tok/s | **739.4 agg tok/s** | **+54.4% (1.54×)** |
 
-### Long-Context Cold Prefill & Decode (Matched Unique-Prose Prompts, 280 W)
+### Long-Context Cold Prefill & Decode (Matched Prompts, 280 W)
 
 Measured back-to-back at 280 W using [`bench/ab_compare.py`](bench/ab_compare.py) against unmodified stock DSpark (`OVERLAY_LOG_HITS=0`):
 
-| Prompt Length | Original Baseline Prefill (Stock DSpark, BF16 KV) | SM120 v2 Prefill (K-Mean Smoothed MXFP8 QK+PV + Direct `kv12s`) | Prefill Speedup | SM120 v2 Decode (`KV12S_BLOCK_N=64`) |
+| Prompt | Stock Prefill | SM120 v2 Prefill | Speedup | SM120 v2 Decode |
 |---:|---:|---:|---:|---:|
-| **14,660 tok** | 1.041 s (14,084 tok/s) | **0.661 s (22,191 tok/s)** | **+57.6% (1.58×)** | **387.1 tok/s** |
-| **29,259 tok** | 2.201 s (13,294 tok/s) | **1.350 s (21,674 tok/s)** | **+63.0% (1.63×)** | **278.5–375.4 tok/s** |
-| **58,459 tok** | 4.921 s (11,880 tok/s) | **2.985 s (19,581 tok/s)** | **+64.8% (1.65×)** | **325.0 tok/s** |
-| **116,859 tok** | 12.121 s (9,641 tok/s) | **7.178 s (16,281 tok/s)** | **+68.9% (1.69×, -4.94 s)** | **250.3–251.6 tok/s** |
-| **239,499 tok** | 35.985 s (6,656 tok/s) | **20.135 s (11,895 tok/s)** | **+78.7% (1.79×, -15.85 s)** | **194.4–208.8 tok/s** |
+| **14.7K** | 1.04 s (14,084 tok/s) | **0.66 s (22,191 tok/s)** | **1.58× (+58%)** | **387 tok/s** |
+| **29.3K** | 2.20 s (13,294 tok/s) | **1.35 s (21,674 tok/s)** | **1.63× (+63%)** | **375 tok/s** |
+| **58.5K** | 4.92 s (11,880 tok/s) | **2.99 s (19,581 tok/s)** | **1.65× (+65%)** | **325 tok/s** |
+| **116.9K** | 12.12 s (9,641 tok/s) | **7.18 s (16,281 tok/s)** | **1.69× (-4.9 s)** | **252 tok/s** |
+| **239.5K** | 35.99 s (6,656 tok/s) | **20.14 s (11,895 tok/s)** | **1.79× (-15.9 s)** | **209 tok/s** |
 
-- `inkling_kv12s` is **bit-identical** to BF16 (`24,864 B/token` across 8 global visits; post-benchmark watermarks: stage 1–4/18, overflow 0/2048, fallback 0/64).
-- Needle-in-a-haystack retrieval verified **verbatim PASS** with K-mean smoothed `INKLING_ATTN_MXFP8_QK=1` at 58.5K, 117K, and 238K (`ALPHA-9003-9472`, 20.08 s TTFT). Pass `INKLING_ATTN_MXFP8_QK=0` to revert to exact BF16 `QK^T` (`22.59 s` / `10,602 tok/s` at 239.5K).
-- `inkling_phoist` passes its 144-call startup self-test; `inkling_scodes` runs with bitwise warm-up self-checks enabled.
-- GPU returns cleanly to `P8` idle (~17–20 W, 172–180 MHz SM / 405 MHz mem) within ~25 s after load; sustained load stays within the 280 W Max-Q cap.
-- **Note on baseline vs non-speculative decode:** The original baseline already runs SGLang's bundled `DSPARK` 8-token speculative drafter (vs ~85–100 tok/s raw autoregressive decode), so decode gains above reflect DFlash2 + SM120 overlays over stock DSpark.
-- **Verification, calibration & profiling tools:** `overlay/tools/gpu_check_sm120_v2.py` (kernel accuracy, CUDA-graph, and microbenchmark suite), `overlay/tools/calibrate_sm120.py` (cold-L2 SM120 config calibration sweep for `wide`, `pico12`, `moe2`, `mx8dense`, `ctx8`, and `dfaccept`), and `scripts/profile_nsys.sh` + `bench/analyze_nsys.py` (Nsight Systems workload profiler).
+- **Stock baseline:** Unmodified SGLang DSpark (BF16 KV, 524K capacity, 8-token speculative drafter vs ~85–100 tok/s raw autoregressive decode).
+- **SM120 v2 defaults:** DFlash2 + lossless `kv12s` (`24,864 B/tok`, `BLOCK_N=64`, `KV12S_BF16_SCRATCH=auto` reclaiming ~2.03 GiB) + K-mean smoothed MXFP8 `QK+PV` with direct `kv12s` unpack + `INKLING_WIDE_SPLITK="qkvr=4,wo=8,head=1"` (`+6.0%` on `c4` vs auto split-K).
+- **Accuracy:** `inkling_kv12s` is bit-identical to BF16 (watermarks: stage 1–4/18, overflow 0/2048, fallback 0/64). Needle-in-a-haystack verified **verbatim PASS** with smoothed `INKLING_ATTN_MXFP8_QK=1` at 58.5K, 117K, and 238K (`ALPHA-9003-9472`, `20.08 s` TTFT). Set `INKLING_ATTN_MXFP8_QK=0` for exact BF16 `QK^T` (`22.59 s` / `10,602 tok/s` at 239.5K).
+- **Stability & power:** `inkling_phoist` passes its 144-call startup self-test; `inkling_scodes` runs bitwise warm-up checks; GPU stays within the 280 W Max-Q cap and returns to `P8` idle (~17–20 W) within ~25 s.
+- **Verification, calibration & profiling tools:** `overlay/tools/gpu_check_sm120_v2.py` (kernel accuracy, CUDA-graph, and microbenchmark suite), `overlay/tools/calibrate_sm120.py` (cold-L2 SM120 sweep for `wide`, `pico12`, `moe2`, `mx8dense`, `ctx8`, and `dfaccept`), and `scripts/profile_nsys.sh` + `bench/analyze_nsys.py` (Nsight Systems profiler).
 
 ---
 
@@ -122,7 +121,7 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 | `KV12S_INKERNEL_BIAS` | `1` | In-kernel `rel_bias` on global `kv12s` verify at `c5+` (`VATTN_BIAS_MIN_TOKENS=33`; zero cost at `c1..c4`) |
 | `KV12S_SETTLE` | `shared` | Packed-KV verify settle mode: `shared` (default, exact), `1` (batched), or `0` |
 | `INKLING_WIDE_SPLITK` | `qkvr=4,wo=8,head=1` | SM120-calibrated split-K (`+6.0%` `c4` concurrent; fixes 188-SM `wo_ud` `s11` oversplit) |
-| `INKLING_MOE2_MXFP8` | `12289-24576@2304x1152:tile_m=128,tile_n=128` | SM120-swept bit-exact MXFP8 MoE rule for layers 20–23 (`+13.1%` `w2` @ `T~2048`) |
+| `INKLING_MOE2_MXFP8` | `SM120 rule` | Default `12289-24576@2304x1152:tile_m=128,tile_n=128` (bit-exact `+13.1%` `w2` @ `T~2048`) |
 | `INKLING_PICO12_STACK1_KV_MT` | `2` | Bit-exact SM120 `stack1` K/V tile setting (`-2.0 us` @ `M=8`, `-4.1 us` @ `M=16`) |
 | `DFLASH_CTX8` | `0` | Ruled out on SM120 (`b12x` MXFP8 is 2.5× slower than BF16 on 1.8 TB/s GDDR7); keep `0` |
 | `MM` | `0` | Opt-in (v2.9.8): `1` enables multimodal image input on `kv12s` with `inkling_mm` bounds (`16384` tokens) |
