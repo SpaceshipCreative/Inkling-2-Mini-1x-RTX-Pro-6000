@@ -284,8 +284,11 @@ struct CollectiveMma<
   static_assert(cute::is_same_v<ElementSF, cutlass::float_ue4m3_t>, "scodes: NVFP4 (UE4M3) scales only");
   static constexpr int ScodesChunksPerStage = size<2>(TileShape{}) / 128;
   static constexpr int ScodesStageBytes = ScodesChunksPerStage * inkling_scodes::kChunkBytes;
+  static constexpr size_t ScodesSfaStageBytes = cute::size(cute::filter_zeros(SmemLayoutAtomSFA{}));
   static_assert(cosize(take<0,2>(SmemLayoutAtomSFA{})) == ScodesChunksPerStage * inkling_scodes::kChunkWords * 4,
                 "scodes: unexpected SFA smem tile size");
+  static_assert(ScodesSfaStageBytes == cute::cosize_v<SmemLayoutAtomSFA>,
+                "scodes: SFA stage stride must match atom cosize for double buffering");
   static_assert(size(TiledMma{}) == inkling_scodes::kChunkWords,
                 "scodes: the decode assigns one SFA word per chunk to each of the 256 consumer threads");
 
@@ -304,8 +307,9 @@ struct CollectiveMma<
     struct TensorStorage : cute::aligned_struct<128, _0> {
       alignas(1024) cute::ArrayEngine<SmemAllocTypeA, cute::cosize_v<SmemLayoutA>> smem_A;
       alignas(1024) cute::ArrayEngine<SmemAllocTypeB, cute::cosize_v<SmemLayoutB>> smem_B;
-      // scodes: ONE decoded SFA stage (the consumers rewrite it for every k tile), not one per pipeline stage.
-      alignas(16)   cute::ArrayEngine<ElementSF, cute::cosize_v<SmemLayoutAtomSFA>> smem_SFA;
+      // scodes: TWO decoded SFA buffers (ping-pong) so consumers decode the next k-tile before a single
+      // NamedBarrier::sync (collapsing 2 barriers/k-tile -> 1, matching stock CUTLASS).
+      alignas(16)   cute::ArrayEngine<ElementSF, 2 * cute::cosize_v<SmemLayoutAtomSFA>> smem_SFA;
       alignas(16)   cute::ArrayEngine<ElementSF, cute::cosize_v<SmemLayoutSFB>> smem_SFB;
       // scodes: per pipeline stage the code chunks of the A tile, written by cp.async.bulk.
       alignas(128)  cute::ArrayEngine<uint8_t, DispatchPolicy::Stages * ScodesStageBytes> smem_codes;
@@ -314,7 +318,6 @@ struct CollectiveMma<
     struct TensorMapStorage : cute::aligned_struct<128, _0> {
       cute::TmaDescriptor smem_tensormap_A;
       cute::TmaDescriptor smem_tensormap_B;
-      cute::TmaDescriptor smem_tensormap_SFA;
       cute::TmaDescriptor smem_tensormap_SFB;
     } tensormaps;
 
@@ -363,14 +366,6 @@ struct CollectiveMma<
         make_shape(shape<1>(TileShape{}), shape<2>(TileShape{})),
         _1{}));  // No programmatic multicast
 
-    using TMA_SFA = decltype(make_tma_copy<uint16_t>(
-        GmemTiledCopySFA{},
-        make_tensor(static_cast<ElementSF const*>(nullptr), InternalLayoutSFA{}),
-        SmemLayoutSFA{}(_,_,cute::Int<0>{}),
-        make_shape(shape<0>(TileShape{}), shape<2>(TileShape{})),
-        _1{}));  // No programmatic multicast
-
-
     using TMA_SFB = decltype(make_tma_copy<uint16_t>(
         GmemTiledCopySFB{},
         make_tensor(static_cast<ElementSF const*>(nullptr), InternalLayoutSFB{}),
@@ -380,7 +375,6 @@ struct CollectiveMma<
 
     TMA_A tma_load_a;
     TMA_B tma_load_b;
-    TMA_SFA tma_load_sfa;
     TMA_SFB tma_load_sfb;
     uint32_t tma_transaction_bytes = TmaTransactionBytes;
     uint32_t tma_transaction_bytes_mk = TmaTransactionBytesMK;
@@ -410,7 +404,8 @@ struct CollectiveMma<
   to_underlying_arguments(ProblemShape const& problem_shapes, Arguments const& args, void* workspace) {
     (void) workspace;
     // These tensor shapes (only applicable for grouped gemm) and pointers are only used to create tensormap/tma desc.
-    // These will be replaced with correct values before the initial tma load.
+    // For scodes grouped GEMM, A (expert weight) has invariant M=scodes_rows, K=scodes_chunks*128, and packed stride
+    // across every expert, so we bake A's dims/strides once here and only update ptr_A on expert switch.
     auto init_M = int32_t(size<0>(TileShape{}));
     auto init_N = int32_t(size<1>(TileShape{}));
     auto init_K = int32_t(size<2>(TileShape{}));
@@ -419,20 +414,24 @@ struct CollectiveMma<
     // Batches/Groups are managed by using appropriate pointers to input matrices
     TmaInternalElementA const* ptr_A_first_batch = nullptr;
     TmaInternalElementB const* ptr_B_first_batch = nullptr;
-    ElementSF const* ptr_SFA_first_batch = nullptr;
     ElementSF const* ptr_SFB_first_batch = nullptr;
 
+    auto init_M_A = init_M;
+    auto init_K_A = init_K;
     InternalStrideA stride_a;
     InternalStrideB stride_b;
-    InternalLayoutSFA layout_SFA;
     InternalLayoutSFB layout_SFB;
 
     if constexpr (IsGroupedGemmKernel) {
-      // Strides for Grouped Gemm will be replaced prior to the first access regardless.
-      stride_a = InternalStrideA{};
+      if (args.scodes_rows > 0 && args.scodes_chunks > 0) {
+        init_M_A = args.scodes_rows;
+        init_K_A = args.scodes_chunks * 128;
+        stride_a = cutlass::make_cute_packed_stride(InternalStrideA{}, {init_M_A, init_K_A, 1});
+      } else {
+        stride_a = InternalStrideA{};
+      }
       stride_b = InternalStrideB{};
-      layout_SFA = Sm1xxBlkScaledConfig::tile_atom_to_shape_SFA(cute::make_shape(init_M, init_N, init_K, 1));
-      layout_SFB = Sm1xxBlkScaledConfig::tile_atom_to_shape_SFA(cute::make_shape(init_M, init_N, init_K, 1));
+      layout_SFB = Sm1xxBlkScaledConfig::tile_atom_to_shape_SFB(cute::make_shape(init_M, init_N, init_K, 1));
     }
     else {
       // Tensor shapes for Ptr-Array are initialized correctly only here.
@@ -440,16 +439,16 @@ struct CollectiveMma<
       init_M = get<0>(problem_shape_MNK);
       init_N = get<1>(problem_shape_MNK);
       init_K = get<2>(problem_shape_MNK);
+      init_M_A = init_M;
+      init_K_A = init_K;
 
       stride_a = args.dA;
       stride_b = args.dB;
-      layout_SFA = args.layout_SFA;
       layout_SFB = args.layout_SFB;
     }
 
-    Tensor tensor_a = make_tensor(ptr_A_first_batch, make_layout(make_shape(init_M,init_K,init_L), stride_a));
+    Tensor tensor_a = make_tensor(ptr_A_first_batch, make_layout(make_shape(init_M_A,init_K_A,init_L), stride_a));
     Tensor tensor_b = make_tensor(ptr_B_first_batch, make_layout(make_shape(init_N,init_K,init_L), stride_b));
-    Tensor tensor_sfa = make_tensor(ptr_SFA_first_batch, layout_SFA);
     Tensor tensor_sfb = make_tensor(ptr_SFB_first_batch, layout_SFB);
 
     typename Params::TMA_A tma_load_a = make_tma_copy(
@@ -465,13 +464,6 @@ struct CollectiveMma<
         make_shape(shape<1>(TileShape{}), shape<2>(TileShape{})),
         _1{}); // No programmatic multicast
 
-    typename Params::TMA_SFA tma_load_sfa = make_tma_copy<uint16_t>(
-        GmemTiledCopySFA{},
-        tensor_sfa,
-        SmemLayoutSFA{}(_,_,cute::Int<0>{}),
-        make_shape(shape<0>(TileShape{}), shape<2>(TileShape{})),
-        _1{}); // No programmatic multicast
-
     typename Params::TMA_SFB tma_load_sfb = make_tma_copy<uint16_t>(
         GmemTiledCopySFB{},
         tensor_sfb,
@@ -482,7 +474,6 @@ struct CollectiveMma<
     return {
       tma_load_a,
       tma_load_b,
-      tma_load_sfa,
       tma_load_sfb,
       TmaTransactionBytes,
       TmaTransactionBytesMK,
@@ -507,9 +498,9 @@ struct CollectiveMma<
   template <class ProblemShape>
   static size_t
   get_workspace_size(ProblemShape const& problem_shape, Arguments const& args, int sm_count) {
-    constexpr uint32_t NumInputTensors = 4;
+    // scodes: only A, B, SFB use TMA descriptors (SFA is loaded via cp.async.bulk from scodes_codes).
+    constexpr uint32_t NumInputTensors = 3;
     constexpr size_t SizeOfCuTensorMap = sizeof(cute::TmaDescriptor);
-    // Allocate gmem space for input tensormaps per each SM, A tensormap copies followed by B tensormap copies
     return (NumInputTensors * SizeOfCuTensorMap * sm_count);
   }
 
@@ -711,40 +702,32 @@ struct CollectiveMma<
     Tensor mA_mkl = params.tma_load_a.get_tma_tensor(make_shape(M,K,init_L));                          // (m,k,l)
     Tensor mB_nkl = params.tma_load_b.get_tma_tensor(make_shape(N,K,init_L));                          // (n,k,l)
 
-    // Represent the full tensor of Scale factors
-    InternalLayoutSFA layout_SFA{};
+    // Represent the full tensor of SFB scale factors (SFA uses scodes bulk copy, not TMA).
     InternalLayoutSFB layout_SFB{};
     if constexpr (IsGroupedGemmKernel) {
-      layout_SFA = params.layout_SFA[0];
       layout_SFB = params.layout_SFB[0];
     }
     else {
-      layout_SFA = params.layout_SFA;
       layout_SFB = params.layout_SFB;
     }
 
-    Tensor mSFA_mkl = params.tma_load_sfa.get_tma_tensor(shape(layout_SFA));
     Tensor mSFB_nkl = params.tma_load_sfb.get_tma_tensor(shape(layout_SFB));
 
     // Make tiled views, defer the slice
     Tensor gA_mkl = local_tile(mA_mkl, TileShape{}, make_coord(_,_,_), Step<_1, X,_1>{});        // (BLK_M,BLK_K,m,k,l)
     Tensor gB_nkl = local_tile(mB_nkl, TileShape{}, make_coord(_,_,_), Step< X,_1,_1>{});        // (BLK_N,BLK_K,n,k,l)
-
-    Tensor gSFA_mkl = local_tile(mSFA_mkl, TileShape{}, make_coord(_,_,_), Step<_1, X,_1>{});    // (TILE_M,TILE_K,m,k,l)
     Tensor gSFB_nkl = local_tile(mSFB_nkl, TileShape{}, make_coord(_,_,_), Step< X,_1,_1>{});    // (TILE_N,TILE_K,n,k,l)
 
-    // scodes: a fifth element carries the current group (expert) for the code chunk addresses; the kernel only
+    // scodes: fourth element carries the current group (expert) for the code chunk addresses; the kernel only
     // reads elements 0 and 1 and hands the tuple back to load() and tensors_perform_update().
-    return cute::make_tuple(gA_mkl, gB_nkl, gSFA_mkl, gSFB_nkl, int32_t(0));
+    return cute::make_tuple(gA_mkl, gB_nkl, gSFB_nkl, int32_t(0));
   }
 
   /// Perform a collective-scoped matrix multiply-accumulate
   /// Producer Perspective
   template <
-    class TensorA, class TensorB,
-    class TensorSFA, class TensorSFB,
-    class TensorMapA, class TensorMapB,
-    class TensorMapSFA, class TensorMapSFB,
+    class TensorA, class TensorB, class TensorSFB,
+    class TensorMapA, class TensorMapB, class TensorMapSFB,
     class KTileIterator, class BlockCoord
   >
   CUTLASS_DEVICE void
@@ -752,8 +735,8 @@ struct CollectiveMma<
       Params const& params,
       MainloopPipeline pipeline,
       PipelineState smem_pipe_write,
-      cute::tuple<TensorA, TensorB, TensorSFA, TensorSFB, int32_t> const& load_inputs,
-      cute::tuple<TensorMapA, TensorMapB, TensorMapSFA, TensorMapSFB> const& input_tensormaps,
+      cute::tuple<TensorA, TensorB, TensorSFB, int32_t> const& load_inputs,
+      cute::tuple<TensorMapA, TensorMapB, TensorMapSFB> const& input_tensormaps,
       BlockCoord const& blk_coord,
       KTileIterator k_tile_iter, int k_tile_count,
       int thread_idx,
@@ -768,10 +751,10 @@ struct CollectiveMma<
       Tensor sSFB = make_tensor(make_smem_ptr(shared_tensors.smem_SFB.begin()), SmemLayoutSFB{});  // (BLK_N,BLK_K,PIPE)
 
       //
-      // Prepare the TMA loads for A, B, SFA and SFB
+      // Prepare the TMA loads for A, B, and SFB (SFA uses scodes bulk copy)
       //
 
-      auto [gA_mkl, gB_nkl, gSFA_mkl, gSFB_nkl, scodes_group] = load_inputs;
+      auto [gA_mkl, gB_nkl, gSFB_nkl, scodes_group] = load_inputs;
 
       auto block_tma_a = params.tma_load_a.get_slice(0);
       auto block_tma_b = params.tma_load_b.get_slice(0);
@@ -829,7 +812,7 @@ struct CollectiveMma<
         cute::SM90_BULK_COPY_G2S::copy(
             scodes_src + static_cast<int64_t>(*k_tile_iter) * ScodesStageBytes, tma_barrier,
             scodes_dst + write_stage * ScodesStageBytes, ScodesStageBytes);
-        copy(params.tma_load_sfb.with(get<3>(input_tensormaps),*tma_barrier), tBgSFB(_,_,_,*k_tile_iter), tBsSFB(_,_,_,write_stage));
+        copy(params.tma_load_sfb.with(get<2>(input_tensormaps),*tma_barrier), tBgSFB(_,_,_,*k_tile_iter), tBsSFB(_,_,_,write_stage));
 
         // Advance k tile
         ++k_tile_iter;
@@ -970,9 +953,10 @@ struct CollectiveMma<
     auto K_BLOCK_MAX = size<2>(tCrA);
 
     int read_stage = smem_pipe_read.index();
+    int sfa_buf = 0;
     auto tCsA_stage   = tCsA(_,_,_,read_stage);
     auto tCsB_stage   = tCsB(_,_,_,read_stage);
-    auto tCsSFA_stage = tCsSFA(_,_,_,0);  // scodes: the single decoded SFA buffer
+    auto tCsSFA_stage = tCsSFA(_,_,_,sfa_buf);  // scodes: double-buffered decoded SFA (0 or 1)
     auto tCsSFB_stage = tCsSFB(_,_,_,read_stage);
 
     // scodes: expand the code chunks of a pipeline stage into the decoded SFA buffer. Thread t writes SFA word t of
@@ -1006,11 +990,12 @@ struct CollectiveMma<
       }
     };
     scodes_prefetch(0);
+    constexpr size_t kSfaStageWords = ScodesSfaStageBytes / sizeof(uint32_t);
     uint32_t* const scodes_sfa = reinterpret_cast<uint32_t*>(raw_pointer_cast(shared_tensors.smem_SFA.begin()));
     uint8_t const* const scodes_smem = shared_tensors.smem_codes.begin();
     int const scodes_byte = scodes_tid >> 1;
     int const scodes_shift = (scodes_tid & 1) * 4;
-    auto scodes_decode = [&](int stage, int k_tile_abs) {
+    auto scodes_decode = [&](int stage, int k_tile_abs, int dst_buf) {
       uint32_t raw_cur[ScodesChunksPerStage];
       CUTLASS_PRAGMA_UNROLL
       for (int c = 0; c < ScodesChunksPerStage; ++c) {
@@ -1019,6 +1004,7 @@ struct CollectiveMma<
       if (scodes_esc) {
         scodes_prefetch(k_tile_abs + 1);
       }
+      uint32_t* const dst_sfa = scodes_sfa + static_cast<size_t>(dst_buf) * kSfaStageWords;
       CUTLASS_PRAGMA_UNROLL
       for (int c = 0; c < ScodesChunksPerStage; ++c) {
         uint32_t v = 0u;
@@ -1037,7 +1023,7 @@ struct CollectiveMma<
             v = raw_cur[c];  // a byte of this word is an escape (code 31): the stock word is exact
           }
         }
-        scodes_sfa[c * inkling_scodes::kChunkWords + scodes_tid] = v;
+        dst_sfa[c * inkling_scodes::kChunkWords + scodes_tid] = v;
       }
     };
     int scodes_k_tile = 0;
@@ -1064,8 +1050,8 @@ struct CollectiveMma<
     };
 
     pipeline.consumer_wait(smem_pipe_read);
-    // scodes: decode the first stage; every consumer thread must see the whole buffer before its smem->rmem copy.
-    scodes_decode(read_stage, scodes_k_tile);
+    // scodes: decode the first stage into sfa_buf=0; every consumer thread must see it before smem->rmem copy.
+    scodes_decode(read_stage, scodes_k_tile, sfa_buf);
     cutlass::arch::NamedBarrier::sync(
       thr_size(tiled_mma), cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
 
@@ -1080,22 +1066,27 @@ struct CollectiveMma<
         auto k_block_next = ((k_block + 1) == K_BLOCK_MAX) ? 0 : (k_block + 1);
 
         if (k_block == K_BLOCK_MAX - 1) {
-          cutlass::arch::NamedBarrier::sync(
-          thr_size(tiled_mma), cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
-          // UNLOCK smem_pipe_read, done _computing_ on it
-          pipeline.consumer_release(smem_pipe_read);
-          ++smem_pipe_read;
-          read_stage = smem_pipe_read.index();
-          tCsA_stage   = tCsA(_,_,_,read_stage);
-          tCsB_stage   = tCsB(_,_,_,read_stage);
-          tCsSFB_stage = tCsSFB(_,_,_,read_stage);
-          pipeline.consumer_wait(smem_pipe_read);
-          // scodes: every thread copied its last SFA registers of the previous stage before the barrier above, so
-          // the decoded buffer can be rewritten now; the second barrier publishes it before the copies below.
+          // scodes: wait on the next TMA stage and decode into the disjoint ping-pong SFA buffer (sfa_buf ^ 1)
+          // BEFORE a single NamedBarrier::sync (safe since Stages >= 2 and sfa_buf ^ 1 was drained on the previous
+          // k-tile's barrier). One barrier both drains reads of old smem_pipe_read and publishes new smem_SFA!
+          PipelineState smem_pipe_next = smem_pipe_read;
+          ++smem_pipe_next;
+          int next_stage = smem_pipe_next.index();
+          int next_sfa_buf = sfa_buf ^ 1;
+          pipeline.consumer_wait(smem_pipe_next);
           ++scodes_k_tile;
-          scodes_decode(read_stage, scodes_k_tile);
+          scodes_decode(next_stage, scodes_k_tile, next_sfa_buf);
           cutlass::arch::NamedBarrier::sync(
             thr_size(tiled_mma), cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
+          // UNLOCK old smem_pipe_read after all consumers have finished reading it
+          pipeline.consumer_release(smem_pipe_read);
+          smem_pipe_read = smem_pipe_next;
+          read_stage = next_stage;
+          sfa_buf = next_sfa_buf;
+          tCsA_stage   = tCsA(_,_,_,read_stage);
+          tCsB_stage   = tCsB(_,_,_,read_stage);
+          tCsSFA_stage = tCsSFA(_,_,_,sfa_buf);
+          tCsSFB_stage = tCsSFB(_,_,_,read_stage);
         }
 
         copy_kblock(k_block_next);
@@ -1147,28 +1138,23 @@ struct CollectiveMma<
 
     cute::TmaDescriptor* tma_desc_a = &gmem_tensormap[sm_idx];
     cute::TmaDescriptor* tma_desc_b = &gmem_tensormap[sm_idx + sm_count];
-    cute::TmaDescriptor* tma_desc_sfa = &gmem_tensormap[sm_idx + 2 * sm_count];
-    cute::TmaDescriptor* tma_desc_sfb = &gmem_tensormap[sm_idx + 3 * sm_count];
+    cute::TmaDescriptor* tma_desc_sfb = &gmem_tensormap[sm_idx + 2 * sm_count];
 
     if (cute::elect_one_sync()) {
-      // Bringing tensormaps from params to smem for modification later
+      // Bringing tensormaps from params to smem for modification later (SFA uses bulk copy, no TMA descriptor).
       Tensor pA_tensormap = make_tensor(mainloop_params.tma_load_a.get_tma_descriptor(), Int<1>{}, Int<1>{});
       Tensor sA_tensormap = make_tensor(make_smem_ptr(&shared_tensormaps.smem_tensormap_A), Int<1>{}, Int<1>{});
       Tensor pB_tensormap = make_tensor(mainloop_params.tma_load_b.get_tma_descriptor(), Int<1>{}, Int<1>{});
       Tensor sB_tensormap = make_tensor(make_smem_ptr(&shared_tensormaps.smem_tensormap_B), Int<1>{}, Int<1>{});
-
-      Tensor pSFA_tensormap = make_tensor(mainloop_params.tma_load_sfa.get_tma_descriptor(), Int<1>{}, Int<1>{});
-      Tensor sSFA_tensormap = make_tensor(make_smem_ptr(&shared_tensormaps.smem_tensormap_SFA), Int<1>{}, Int<1>{});
       Tensor pSFB_tensormap = make_tensor(mainloop_params.tma_load_sfb.get_tma_descriptor(), Int<1>{}, Int<1>{});
       Tensor sSFB_tensormap = make_tensor(make_smem_ptr(&shared_tensormaps.smem_tensormap_SFB), Int<1>{}, Int<1>{});
 
       copy(recast<uint128_t>(pA_tensormap), recast<uint128_t>(sA_tensormap));
       copy(recast<uint128_t>(pB_tensormap), recast<uint128_t>(sB_tensormap));
-      copy(recast<uint128_t>(pSFA_tensormap), recast<uint128_t>(sSFA_tensormap));
       copy(recast<uint128_t>(pSFB_tensormap), recast<uint128_t>(sSFB_tensormap));
     }
     __syncwarp();
-    return cute::make_tuple(tma_desc_a, tma_desc_b, tma_desc_sfa, tma_desc_sfb);
+    return cute::make_tuple(tma_desc_a, tma_desc_b, tma_desc_sfb);
   }
 
   // Replace address for the global tensor (to be done by single thread)
@@ -1178,14 +1164,11 @@ struct CollectiveMma<
       TensorMapStorage& shared_tensormaps,
       Params const& mainloop_params,
       int32_t next_batch) {
-    // Replacing global_address for the next batch
+    // Replacing global_address for the next batch (A, B, SFB only; SFA uses bulk copy).
     cute::tma_descriptor_replace_addr_in_shared_mem(shared_tensormaps.smem_tensormap_A,
                                                     mainloop_params.ptr_A[next_batch]);
     cute::tma_descriptor_replace_addr_in_shared_mem(shared_tensormaps.smem_tensormap_B,
                                                     mainloop_params.ptr_B[next_batch]);
-
-    cute::tma_descriptor_replace_addr_in_shared_mem(shared_tensormaps.smem_tensormap_SFA,
-                                                    mainloop_params.ptr_SFA[next_batch]);
     cute::tma_descriptor_replace_addr_in_shared_mem(shared_tensormaps.smem_tensormap_SFB,
                                                     mainloop_params.ptr_SFB[next_batch]);
   }
@@ -1199,46 +1182,25 @@ struct CollectiveMma<
       Params const& mainloop_params,
       int32_t next_group,
       ProblemShape_MNKL problem_shape_mnkl) {
-    const uint32_t M = get<0>(problem_shape_mnkl);
     const uint32_t N = get<1>(problem_shape_mnkl);
     const uint32_t K = get<2>(problem_shape_mnkl);
-    // Replace all dims for consistency
+    // scodes: A dims/strides are invariant across all experts (initialized once in to_underlying_arguments), and
+    // SFA does not use TMA — only B and SFB vary with per-expert token count N!
     constexpr int MaxTensorRank = 5;
-    cute::array<uint32_t, MaxTensorRank> prob_shape_A  = {1,1,1,1,1};
-    cute::array<uint64_t, MaxTensorRank> prob_stride_A = {0,0,0,0,0};
-    cute::array<uint32_t, MaxTensorRank> prob_shape_SFA  = {1,1,1,1,1};
-    cute::array<uint64_t, MaxTensorRank> prob_stride_SFA = {0,0,0,0,0};
     cute::array<uint32_t, MaxTensorRank> prob_shape_B  = {1,1,1,1,1};
     cute::array<uint64_t, MaxTensorRank> prob_stride_B = {0,0,0,0,0};
     cute::array<uint32_t, MaxTensorRank> prob_shape_SFB  = {1,1,1,1,1};
     cute::array<uint64_t, MaxTensorRank> prob_stride_SFB = {0,0,0,0,0};
 
-    TmaInternalElementA const* ptr_A = nullptr;
-    Tensor tensor_a = make_tensor(ptr_A, make_shape(M,K,Int<1>{}), mainloop_params.dA[next_group]);
-
     ElementSF const* ptr_SF = nullptr;
-    Tensor tensor_sfa = make_tensor(ptr_SF, mainloop_params.layout_SFA[next_group]);
-
     TmaInternalElementB const* ptr_B = nullptr;
     Tensor tensor_b = make_tensor(ptr_B, make_shape(N,K,Int<1>{}), mainloop_params.dB[next_group]);
-
     Tensor tensor_sfb = make_tensor(ptr_SF, mainloop_params.layout_SFB[next_group]);
 
-    cute::detail::fill_tma_gmem_shape_stride(mainloop_params.tma_load_a, tensor_a,
-                                             prob_shape_A, prob_stride_A);
-    cute::detail::fill_tma_gmem_shape_stride(mainloop_params.tma_load_sfa, tensor_sfa,
-                                             prob_shape_SFA, prob_stride_SFA);
     cute::detail::fill_tma_gmem_shape_stride(mainloop_params.tma_load_b, tensor_b,
                                              prob_shape_B, prob_stride_B);
     cute::detail::fill_tma_gmem_shape_stride(mainloop_params.tma_load_sfb, tensor_sfb,
                                              prob_shape_SFB, prob_stride_SFB);
-    // Convert strides to byte strides
-    for (uint64_t& stride : prob_stride_A) {
-      stride = (stride * sizeof_bits_v<TmaInternalElementA>) / 8;
-    }
-    for (uint64_t& stride : prob_stride_SFA) {
-      stride = (stride * sizeof_bits_v<ElementSF>) / 8;
-    }
     for (uint64_t& stride : prob_stride_B) {
       stride = (stride * sizeof_bits_v<TmaInternalElementB>) / 8;
     }
@@ -1246,12 +1208,6 @@ struct CollectiveMma<
       stride = (stride * sizeof_bits_v<ElementSF>) / 8;
     }
 
-    cute::tma_descriptor_replace_dims_strides_in_shared_mem(shared_tensormaps.smem_tensormap_A,
-                                                            prob_shape_A,
-                                                            prob_stride_A);
-    cute::tma_descriptor_replace_dims_strides_in_shared_mem(shared_tensormaps.smem_tensormap_SFA,
-                                                            prob_shape_SFA,
-                                                            prob_stride_SFA);
     cute::tma_descriptor_replace_dims_strides_in_shared_mem(shared_tensormaps.smem_tensormap_B,
                                                             prob_shape_B,
                                                             prob_stride_B);
@@ -1261,13 +1217,13 @@ struct CollectiveMma<
   }
 
   // The entire warp must call this function collectively (that is, the instructions are aligned)
-  template <class TensorMapA, class TensorMapB, class TensorMapSFA, class TensorMapSFB, class ProblemShape_MNKL>
+  template <class TensorMapA, class TensorMapB, class TensorMapSFB, class ProblemShape_MNKL>
   CUTLASS_DEVICE
   void
   tensormaps_perform_update(
       TensorMapStorage& shared_tensormaps,
       Params const& mainloop_params,
-      cute::tuple<TensorMapA, TensorMapB, TensorMapSFA, TensorMapSFB> const& input_tensormaps,
+      cute::tuple<TensorMapA, TensorMapB, TensorMapSFB> const& input_tensormaps,
       ProblemShape_MNKL problem_shape_mnkl,
       int32_t next_batch) {
     if (cute::elect_one_sync()) {
@@ -1275,19 +1231,19 @@ struct CollectiveMma<
       tensormaps_replace_global_address(shared_tensormaps, mainloop_params, next_batch);
 
       if constexpr (IsGroupedGemmKernel) {
-        // Replacing global dims and strides for the next batch
+        // Replacing global dims and strides for B and SFB (A dims/strides are invariant)
         tensormaps_replace_global_tensor_properties(shared_tensormaps,
           mainloop_params, next_batch, problem_shape_mnkl);
       }
     }
   }
 
-  template <class TensorMapA, class TensorMapB, class TensorMapSFA, class TensorMapSFB>
+  template <class TensorMapA, class TensorMapB, class TensorMapSFB>
   CUTLASS_DEVICE
   void
   tensormaps_cp_fence_release (
       TensorMapStorage& shared_tensormaps,
-      cute::tuple<TensorMapA, TensorMapB, TensorMapSFA, TensorMapSFB> const& input_tensormaps) {
+      cute::tuple<TensorMapA, TensorMapB, TensorMapSFB> const& input_tensormaps) {
     if (cute::elect_one_sync()) {
       cute::tma_desc_commit_group();
       cute::tma_desc_wait_group();
@@ -1295,20 +1251,17 @@ struct CollectiveMma<
     // Entire warp must do this (i.e. it's aligned)
     tma_descriptor_cp_fence_release(get<0>(input_tensormaps), shared_tensormaps.smem_tensormap_A);
     tma_descriptor_cp_fence_release(get<1>(input_tensormaps), shared_tensormaps.smem_tensormap_B);
-
-    tma_descriptor_cp_fence_release(get<2>(input_tensormaps), shared_tensormaps.smem_tensormap_SFA);
-    tma_descriptor_cp_fence_release(get<3>(input_tensormaps), shared_tensormaps.smem_tensormap_SFB);
+    tma_descriptor_cp_fence_release(get<2>(input_tensormaps), shared_tensormaps.smem_tensormap_SFB);
   }
 
   // The entire warp must call this function collectively (that is, the instructions are aligned)
-  template <class TensorMapA, class TensorMapB, class TensorMapSFA, class TensorMapSFB>
+  template <class TensorMapA, class TensorMapB, class TensorMapSFB>
   CUTLASS_DEVICE
   void
-  tensormaps_fence_acquire(cute::tuple<TensorMapA, TensorMapB, TensorMapSFA, TensorMapSFB> const& input_tensormaps) {
+  tensormaps_fence_acquire(cute::tuple<TensorMapA, TensorMapB, TensorMapSFB> const& input_tensormaps) {
     cute::tma_descriptor_fence_acquire(get<0>(input_tensormaps));
     cute::tma_descriptor_fence_acquire(get<1>(input_tensormaps));
     cute::tma_descriptor_fence_acquire(get<2>(input_tensormaps));
-    cute::tma_descriptor_fence_acquire(get<3>(input_tensormaps));
   }
 
   template <class InputTensors, class ProblemShape_MNKL>
@@ -1321,7 +1274,7 @@ struct CollectiveMma<
       [[maybe_unused]] int32_t next_batch) {
     // scodes: remember the group for the code chunk addresses in load().
     return cute::make_tuple(get<0>(input_tensors), get<1>(input_tensors), get<2>(input_tensors),
-                            get<3>(input_tensors), int32_t(next_batch));
+                            int32_t(next_batch));
   }
 
 };
