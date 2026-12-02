@@ -68,9 +68,9 @@ def _mx_scratch(device, num_pages, page_size, hkv, need_k):
         return None
     pages = max(num_pages, entry["pages"] if entry is not None else 0)
     v_fp8 = torch.empty((pages, page_size // 32, hkv, HEAD_DIM, 32), dtype=torch.uint8, device=device)
-    v_sf = torch.empty((pages, page_size // 32, hkv, HEAD_DIM), dtype=torch.uint8, device=device)
+    # Initialize v_sf/k_sf to 1 (2^-126) so UE8M0 NaN (0xFF) can never linger in untouched/tail blocks.
+    v_sf = torch.ones((pages, page_size // 32, hkv, HEAD_DIM), dtype=torch.uint8, device=device)
     k_fp8 = torch.empty((pages, page_size, hkv, HEAD_DIM), dtype=torch.uint8, device=device) if need_k else None
-    # Initialize k_sf to 1 (2^-126) so UE8M0 NaN (0xFF) can never linger in partial-tile tails.
     k_sf = torch.ones((pages, page_size // 64, hkv, 64, 4), dtype=torch.uint8, device=device) if need_k else None
     k_mean = torch.zeros((hkv, HEAD_DIM), dtype=torch.float32, device=device) if need_k else None
     _MX_BUF[key] = {

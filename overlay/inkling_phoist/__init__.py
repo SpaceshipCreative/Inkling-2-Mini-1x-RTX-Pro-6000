@@ -280,6 +280,9 @@ def make_loop_mix(orig):
                  norm_weights=None, eps_norm=1e-6, fuse_norm=True):
         args = (sources, addend, queries, normalize_values, bank, bank_queries, down, gain, forget)
         kw = dict(norm_weights=norm_weights, eps_norm=eps_norm, fuse_norm=fuse_norm)
+        if norm_weights is not None and not fuse_norm:
+            # Delegate stock-norm wrapper to pfuse; its inner loop_mix(..., norm_weights=None) re-enters here.
+            return orig(*args, **kw)
         pack = PACKS.get(bank.sq.data_ptr()) if isinstance(bank, BankList) and bank.sq is not None else None
         nm = bank_queries.shape[0] if bank_queries.dim() == 2 else 0
         where = None

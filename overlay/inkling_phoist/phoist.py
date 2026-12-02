@@ -131,22 +131,26 @@ def loop_mix_hoisted(prep, layer, side, sources, addend, queries, normalize_valu
     kt._stats_dest_kernel[(tokens,)](
         tuple(sources), add, queries, normed, sp, si, tokens, mix.EPS_ATTN_RES, mix.EPS_CTRL,
         nqs, QP, mix._qp(nqs), NSP, addend is not None, bool(normalize_values), D, mix.CH, nd,
-        num_warps=4, enable_fp_fusion=False)
+        num_warps=mix.MIX["row_warps"], enable_fp_fusion=False)
     split, bm, bn, bk = _down_tiles(tokens, dev)
+    down_warps = 4
+    if nm == 1 and tokens <= 8192 and not split:
+        split = True
+        down_warps = 8
     gv = 3 if split else 1
     partials = torch.empty((nm, gv, tokens, rank), dtype=torch.float32, device=dev)
     kt._down_visit_kernel[(nm * gv, triton.cdiv(tokens, bm), triton.cdiv(rank, bn))](
         normed, tuple(bank), bp, bi, mr, down, partials, tokens,
         rank, kdim, split, bm, bn, bk, nm, nd, NBP, QP, qpm, D, 0, 3,
-        num_warps=4, num_stages=_stages(bk), enable_fp_fusion=False)
+        num_warps=down_warps, num_stages=_stages(bk), enable_fp_fusion=False)
     wn = gain if norm_weights is None else torch.stack([w.reshape(D) for w in norm_weights])
     sfx = "" if norm_weights is not None else "f"
     bm1, bn1, warps1, stages1 = (mix.MIX[n + sfx] for n in ("bm1", "bn1", "warps1", "stages1"))
-    if norm_weights is not None and nm == 1:
-        bm1 = mix.MIX.get("mlp_bm1", bm1)
-    kt._mix1_hoist_kernel[(nm, triton.cdiv(tokens, bm1))](
+    split_d = 3 if (norm_weights is None and nm == 1 and tokens >= 512 and D % 3 == 0 and (D // 3) % bn1 == 0) else 1
+    kt._mix1_hoist_kernel[(nm * split_d, triton.cdiv(tokens, bm1))](
         tuple(sources), add, tuple(bank), sp, si, bp, bi, partials, p34, gain, forget, wn, y, tokens,
         float(eps_norm), nm, QP, NSP, NBP, addend is not None, shared, norm_weights is not None, gv, rank,
-        max(16, triton.next_power_of_2(rank)), D, bm1, bn1, stages1, num_warps=warps1, enable_fp_fusion=False)
+        max(16, triton.next_power_of_2(rank)), D, bm1, bn1, stages1, split_d,
+        num_warps=warps1, enable_fp_fusion=False)
     return y
 

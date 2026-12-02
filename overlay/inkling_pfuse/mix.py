@@ -23,11 +23,11 @@ EPS_ATTN_RES = 1e-6  # sglang attn_res() hard-codes 1e-6
 EPS_CTRL = 1e-6  # message_controllers default
 _STAGES1 = int(os.environ.get("INKLING_PFUSE_STAGES1", "2") or 2)
 _MLP_BM1 = int(os.environ.get("INKLING_PFUSE_MLP_BM1", "32") or 32)
+_ROW_WARPS = int(os.environ.get("INKLING_PFUSE_ROW_WARPS", "8") or 8)
 MIX = {"bm": 32, "bn": 64, "warps": 4, "stages": 1, "split_down": True,
-       # _loop_mix1_kernel launch, NORM (two passes) and FP32-out modes. GPU-checked config (check4); on SM120
-       # (188 SMs) stages1=3 and mlp_bm1=16 eliminate the 1-ctrl wave quantization cliff and hide GDDR7 latency.
+       # _loop_mix1_kernel launch, NORM (two passes) and FP32-out modes.
        "per_ctrl": True, "bm1": 32, "mlp_bm1": _MLP_BM1, "bn1": 64, "warps1": 8, "stages1": _STAGES1,
-       "bm1f": 32, "bn1f": 64, "warps1f": 8, "stages1f": _STAGES1}
+       "bm1f": 32, "bn1f": 64, "warps1f": 8, "stages1f": _STAGES1, "row_warps": _ROW_WARPS}
 
 _K = {}
 
@@ -45,6 +45,7 @@ def _kernels():
 
         _K.update(
             resnorm=_triton_mix._resnorm_kernel,
+            resnorm_q1=_triton_mix._resnorm_2pass_q1_kernel,
             stats=_triton_mix._loop_stats_kernel,
             mix=_triton_mix._loop_mix_kernel,
             down_split=_triton_mix._controller_down_split,
@@ -82,12 +83,20 @@ def resnorm(sources, addend, queries, weights, eps_norm, normalize_values, out=N
         assert out.shape == (nq, tokens, D) and out.dtype == torch.bfloat16 and out.is_contiguous()
     y = out if out is not None else torch.empty((nq, tokens, D), dtype=torch.bfloat16, device=sources[0].device)
     if tokens:
-        k["resnorm"][(tokens,)](
-            tuple(sources), addend if addend is not None else sources[0], queries, tuple(weights), y,
-            tokens, EPS_ATTN_RES, float(eps_norm),
-            nq, _qp(nq), NSP, addend is not None, bool(normalize_values), D, CH,
-            num_warps=4, enable_fp_fusion=False,
-        )
+        if nq == 1 and D == 2304 and CH == 256:
+            k["resnorm_q1"][(tokens,)](
+                tuple(sources), addend if addend is not None else sources[0], queries, tuple(weights), y,
+                tokens, EPS_ATTN_RES, float(eps_norm),
+                NSP, addend is not None, bool(normalize_values), D, CH,
+                num_warps=MIX["row_warps"], enable_fp_fusion=False,
+            )
+        else:
+            k["resnorm"][(tokens,)](
+                tuple(sources), addend if addend is not None else sources[0], queries, tuple(weights), y,
+                tokens, EPS_ATTN_RES, float(eps_norm),
+                nq, _qp(nq), NSP, addend is not None, bool(normalize_values), D, CH,
+                num_warps=MIX["row_warps"], enable_fp_fusion=False,
+            )
     return y
 
 
@@ -145,7 +154,7 @@ def loop_mix(sources, addend, queries, normalize_values, bank, bank_queries, dow
         tokens, EPS_ATTN_RES, EPS_CTRL,
         nqs, nm, QP, _qp(nqs), _qp(nm), NSP, NBP, addend is not None, bool(normalize_values), shared, D, CH,
         split_normed, nd,
-        num_warps=4, enable_fp_fusion=False,
+        num_warps=MIX["row_warps"], enable_fp_fusion=False,
     )
     # stock message_controllers, prefill branch (tokens > 16): split-K down projection
     groups = triton.cdiv(kdim, 1024)

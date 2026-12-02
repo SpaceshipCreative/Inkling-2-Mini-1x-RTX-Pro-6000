@@ -485,7 +485,7 @@ void fwd_mx(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor&
     }
   }
 
-  const dim3 blocks(static_cast<unsigned>(((T + 127) / 128 + n_req) * H));
+  const dim3 blocks(static_cast<unsigned>(((T + 127) / 128 + (n_req > 0 ? n_req - 1 : 0)) * H));
   if (mx_qk) {
     if (gated) launch_mx<true, true>(p, blocks, stream);
     else launch_mx<true, false>(p, blocks, stream);
@@ -622,7 +622,7 @@ void fwd_mx_packed(const torch::Tensor& q, const std::vector<torch::Tensor>& pac
     }
   }
 
-  const dim3 blocks(static_cast<unsigned>(((T + 127) / 128 + n_req) * H));
+  const dim3 blocks(static_cast<unsigned>(((T + 127) / 128 + (n_req > 0 ? n_req - 1 : 0)) * H));
   if (mx_qk) {
     if (gated) launch_mx<true, true>(p, blocks, stream);
     else launch_mx<true, false>(p, blocks, stream);

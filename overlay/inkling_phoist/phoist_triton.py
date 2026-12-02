@@ -197,10 +197,23 @@ def _mix1_hoist_kernel(
     NM: tl.constexpr, QP: tl.constexpr, NSP: tl.constexpr, NBP: tl.constexpr,
     HAS_ADD: tl.constexpr, SHARED: tl.constexpr, NORM: tl.constexpr, GV: tl.constexpr, R: tl.constexpr,
     BR: tl.constexpr, D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, STAGES: tl.constexpr,
+    SPLIT_D: tl.constexpr = 1,
 ):
     """pfuse _loop_mix1_kernel; the hidden is the visit partials (GV = 3 groups, or 1 pre-summed) followed by the
-    hoisted groups 3 and 4 (P34 [NM, 2, T, R] of this layer-side), added in group order."""
-    i = tl.program_id(0)
+    hoisted groups 3 and 4 (P34 [NM, 2, T, R] of this layer-side), added in group order.
+    Row-only SP/SI/BP/BI weights are hoisted outside the D/PASSES loops. When NORM=False, SPLIT_D > 1 shards D
+    across program_id(0) to align 1-controller MLP grids to 188 SMs."""
+    p0 = tl.program_id(0)
+    if SPLIT_D > 1:
+        i = p0 // SPLIT_D
+        sd = p0 % SPLIT_D
+        d_chunk: tl.constexpr = D // SPLIT_D
+        d0 = sd * d_chunk
+        d1 = d0 + d_chunk
+    else:
+        i = p0
+        d0 = 0
+        d1 = D
     rows = tl.program_id(1) * BM + tl.arange(0, BM)
     rmask = rows < T
     rows = tl.minimum(rows, T - 1).to(tl.int64)
@@ -218,28 +231,53 @@ def _mix1_hoist_kernel(
         j = i * 0
     else:
         j = i
+    # Hoist row-only SP/SI/BP/BI loads outside PASSES and D loops (bit-identical to inner loads, up to 72x fewer loads/CTA).
+    si_v = tl.load(SI + rows * QP + j, rmask, other=0.0)
+    bi_v = tl.load(BI + rows * QP + i, rmask, other=0.0)
+    sp_base = SP + rows * (NSP * QP) + j
+    bp_base = BP + rows * (NBP * QP) + i
+    sp0 = tl.load(sp_base + 0 * QP, rmask, other=0.0) if len(S) > 0 else si_v
+    sp1 = tl.load(sp_base + 1 * QP, rmask, other=0.0) if len(S) > 1 else si_v
+    sp2 = tl.load(sp_base + 2 * QP, rmask, other=0.0) if len(S) > 2 else si_v
+    sp3 = tl.load(sp_base + 3 * QP, rmask, other=0.0) if len(S) > 3 else si_v
+    sp4 = tl.load(sp_base + 4 * QP, rmask, other=0.0) if len(S) > 4 else si_v
+    sp5 = tl.load(sp_base + 5 * QP, rmask, other=0.0) if len(S) > 5 else si_v
+    sp6 = tl.load(sp_base + 6 * QP, rmask, other=0.0) if len(S) > 6 else si_v
+    sp7 = tl.load(sp_base + 7 * QP, rmask, other=0.0) if len(S) > 7 else si_v
+    bp0 = tl.load(bp_base + 0 * QP, rmask, other=0.0)
+    bp1 = tl.load(bp_base + 1 * QP, rmask, other=0.0)
     ss = tl.zeros([BM], tl.float32)
     rstd = ss
     PASSES: tl.constexpr = 2 if NORM else 1
     for ps in tl.static_range(PASSES):
         if ps == 1:
             rstd = rsqrt_approx_f32(tl.div_rn(ss, tl.full([BM], D, tl.float32)) + eps_norm)
-        for start in tl.range(0, D, BN, num_stages=STAGES):
+        for start in tl.range(d0, d1, BN, num_stages=STAGES):
             cols = start + tl.arange(0, BN)
             mask = rmask[:, None] & (cols[None, :] < D)
             offs = rows[:, None] * D + cols[None, :]
             dacc = tl.zeros([BM, BN], tl.float32)
-            for n in tl.static_range(len(S)):
-                x = _load_src(S, A, n, offs, mask, HAS_ADD)
-                pn = tl.load(SP + rows * (NSP * QP) + n * QP + j, rmask, other=0.0)
-                dacc = tl.fma(pn[:, None], x, dacc)
-            dest = dacc * tl.load(SI + rows * QP + j, rmask, other=0.0)[:, None]
+            if len(S) > 0:
+                dacc = tl.fma(sp0[:, None], _load_src(S, A, 0, offs, mask, HAS_ADD), dacc)
+            if len(S) > 1:
+                dacc = tl.fma(sp1[:, None], _load_src(S, A, 1, offs, mask, HAS_ADD), dacc)
+            if len(S) > 2:
+                dacc = tl.fma(sp2[:, None], _load_src(S, A, 2, offs, mask, HAS_ADD), dacc)
+            if len(S) > 3:
+                dacc = tl.fma(sp3[:, None], _load_src(S, A, 3, offs, mask, HAS_ADD), dacc)
+            if len(S) > 4:
+                dacc = tl.fma(sp4[:, None], _load_src(S, A, 4, offs, mask, HAS_ADD), dacc)
+            if len(S) > 5:
+                dacc = tl.fma(sp5[:, None], _load_src(S, A, 5, offs, mask, HAS_ADD), dacc)
+            if len(S) > 6:
+                dacc = tl.fma(sp6[:, None], _load_src(S, A, 6, offs, mask, HAS_ADD), dacc)
+            if len(S) > 7:
+                dacc = tl.fma(sp7[:, None], _load_src(S, A, 7, offs, mask, HAS_ADD), dacc)
+            dest = dacc * si_v[:, None]
             macc = tl.zeros([BM, BN], tl.float32)
-            for n in tl.static_range(len(B)):
-                x = tl.load(B[n] + offs, mask, other=0.0).to(tl.float32)
-                pn = tl.load(BP + rows * (NBP * QP) + n * QP + i, rmask, other=0.0)
-                macc = tl.fma(pn[:, None], x, macc)
-            msg = macc * tl.load(BI + rows * QP + i, rmask, other=0.0)[:, None]
+            macc = tl.fma(bp0[:, None], tl.load(B[0] + offs, mask, other=0.0).to(tl.float32), macc)
+            macc = tl.fma(bp1[:, None], tl.load(B[1] + offs, mask, other=0.0).to(tl.float32), macc)
+            msg = macc * bi_v[:, None]
             wofs = i * D * R + cols[None, :] * R + rk[:, None]
             wok = (rk[:, None] < R) & (cols[None, :] < D)
             gain = tl.dot(h, tl.load(Gain + wofs, wok, other=0.0))
