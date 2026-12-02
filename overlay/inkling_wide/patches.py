@@ -68,6 +68,8 @@ def _ext():
         cfg = STATE["cfg"]
         ext = build.load(cfg["cache_dir"], verbose=cfg["verbose"])
         ext.prepare(torch.cuda.current_device())
+        if hasattr(ext, "set_narrow"):
+            ext.set_narrow(bool(ops.SET.narrow))
         ops.EXT = ext
     return ops.EXT
 
@@ -267,9 +269,10 @@ def _mb(n):
 def _settings_text():
     s = ops.SET
     caps = ",".join(f"{k}={v}" for k, v in s.max_m_kind.items())
-    return (f"min_m={s.min_m} max_m={s.max_m} ({caps}) scope={s.scope} fmt={s.fmt} pdl={int(s.pdl)} mg={s.mg} "
-            f"pfd={s.pfd} "
-            f"splitk={s.splitk or 'auto'}")
+    mins = ",".join(f"{k}={v}" for k, v in s.min_m_kind.items())
+    min_s = f" ({mins})" if mins else ""
+    return (f"min_m={s.min_m}{min_s} max_m={s.max_m} ({caps}) scope={s.scope} fmt={s.fmt} pdl={int(s.pdl)} "
+            f"narrow={int(s.narrow)} mg={s.mg} pfd={s.pfd} splitk={s.splitk or 'auto'}")
 
 
 def prepare_target(model):
@@ -334,7 +337,8 @@ def prepare_target(model):
         parts.append(f"head [{e.n}x{e.k}] {'bf16x' if e.fmt == ops.BF16X else 'raw'}")
     if device is not None and device.type == "cuda":
         ops.SET.sms = torch.cuda.get_device_properties(device).multi_processor_count
-    ws_bytes = ops.ensure_workspace(entries, ops.SET.min_m, ops.SET.max_m, device) if device is not None else 0
+    eff_min_m = min([ops.SET.min_m] + list(ops.SET.min_m_kind.values()))
+    ws_bytes = ops.ensure_workspace(entries, eff_min_m, ops.SET.max_m, device) if device is not None else 0
     skip = ""
     if skipped:
         first = "; ".join(f"{k}: {v}" for k, v in list(skipped.items())[:3])

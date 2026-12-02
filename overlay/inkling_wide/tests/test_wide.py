@@ -62,7 +62,9 @@ def configure(levers=("dense", "lmhead"), min_m=17, max_m=256, fmt="auto", split
     ops.EXT = WEXT
     ops.SET.require_cuda = False
     ops.SET.min_m, ops.SET.max_m, ops.SET.fmt = min_m, max_m, fmt
+    ops.SET.min_m_kind = {}
     ops.SET.max_m_kind = {}
+    ops.SET.narrow = True
     ops.SET.splitk = dict(splitk or {})
     ops.SET.sms = 48
     ops.SET.pdl = True
@@ -146,13 +148,23 @@ class Settings(unittest.TestCase):
                 inkling_wide.config_from_env(env)
 
     def test_kind_caps(self):
-        cfg = inkling_wide.config_from_env({"INKLING_WIDE_MAX_M_KIND": "wo=64"})
+        cfg = inkling_wide.config_from_env({"INKLING_WIDE_MAX_M_KIND": "wo=64", "INKLING_WIDE_MIN_M_KIND": "qkvr=1",
+                                            "INKLING_WIDE_NARROW": "0"})
         self.assertEqual(cfg["max_m_kind"], {"qkvr": 96, "wo": 64, "head": 256})
+        self.assertEqual(cfg["min_m_kind"], {"qkvr": 1})
+        self.assertFalse(cfg["narrow"])
         with self.assertRaises(ValueError):
             inkling_wide.config_from_env({"INKLING_WIDE_MAX_M_KIND": "wo=300"})
         configure()
+        ops.SET.min_m_kind = {"qkvr": 1}
         ops.SET.max_m_kind = {"wo": 32}
+        self.assertTrue(ops.in_range(8, "qkvr") and not ops.in_range(8, "wo"))
         self.assertTrue(ops.in_range(32, "wo") and not ops.in_range(33, "wo") and ops.in_range(200, "qkvr"))
+        ops.SET.sms = 188
+        self.assertEqual(ops.choose_split(8600, 2304, 8, "qkvr", stacked=True), 1)
+        self.assertEqual(ops.choose_split(8600, 2304, 32, "qkvr", stacked=False), 2)
+        self.assertEqual(ops.choose_split(8600, 2304, 32, "qkvr", stacked=True), 2)
+        self.assertEqual(ops.choose_split(2304, 3072, 32, "wo"), 6)
 
     def test_source_checks(self):
         import shutil

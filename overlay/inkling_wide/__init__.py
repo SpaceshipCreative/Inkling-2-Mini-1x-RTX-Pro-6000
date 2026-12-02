@@ -116,9 +116,11 @@ def config_from_env(env=None):
     env = os.environ if env is None else env
     min_m = _int_env(env, "INKLING_WIDE_MIN_M", 17, 1, 256)
     max_m = _int_env(env, "INKLING_WIDE_MAX_M", 256, min_m, 256)
+    min_m_kind = parse_kinds(env.get("INKLING_WIDE_MIN_M_KIND", ""), "INKLING_WIDE_MIN_M_KIND", 1, 256)
     max_m_kind = {"qkvr": 96, "wo": 32, "head": 256}
     max_m_kind.update(parse_kinds(env.get("INKLING_WIDE_MAX_M_KIND", ""), "INKLING_WIDE_MAX_M_KIND", 1, 256))
     pdl = _int_env(env, "INKLING_WIDE_PDL", 1, 0, 1)
+    narrow = _int_env(env, "INKLING_WIDE_NARROW", 1, 0, 1)
     mt = _int_env(env, "INKLING_WIDE_MT", 0, 0, 2)
     mg = _int_env(env, "INKLING_WIDE_MG", 2, 0, 2)
     pfd = _int_env(env, "INKLING_WIDE_PFD", 1, 0, 64)
@@ -134,8 +136,10 @@ def config_from_env(env=None):
     return {
         "min_m": min_m,
         "max_m": max_m,
+        "min_m_kind": min_m_kind,
         "max_m_kind": max_m_kind,
         "pdl": bool(pdl),
+        "narrow": bool(narrow),
         "mt": mt,
         "mg": mg,
         "pfd": pfd,
@@ -212,8 +216,11 @@ def _configure():
     if patches.STATE["cfg"] is None:
         cfg = STATE["cfg"]
         ops.SET.min_m, ops.SET.max_m = cfg["min_m"], cfg["max_m"]
+        ops.SET.min_m_kind = dict(cfg["min_m_kind"])
         ops.SET.max_m_kind = dict(cfg["max_m_kind"])
-        ops.SET.pdl, ops.SET.fmt, ops.SET.splitk = cfg["pdl"], cfg["fmt"], dict(cfg["splitk"])
+        ops.SET.pdl, ops.SET.narrow, ops.SET.fmt, ops.SET.splitk = (
+            cfg["pdl"], cfg["narrow"], cfg["fmt"], dict(cfg["splitk"]),
+        )
         ops.SET.mt, ops.SET.mg, ops.SET.pfd = cfg["mt"], cfg["mg"], cfg["pfd"]
         ops.SET.scope = cfg["scope"]
         ops.LOG = _log
