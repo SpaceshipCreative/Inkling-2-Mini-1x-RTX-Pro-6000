@@ -32,7 +32,7 @@ The upstream recipe targets DGX Spark (GB10, `sm_121`, ARM64, 128 GiB unified LP
    - `MM=0` (default) runs text-only; `MM=1` enables SGLang `--enable-multimodal --mm-io-worker-num 1` directly on top of `inkling_kv12s` (no BF16 gather) with `inkling_mm` per-request and in-flight vision-token bounds (`16384`).
    - `--swa-full-tokens-ratio 0.05` allocates `52,352` SWA tokens (~8.0 GiB) to avoid multi-session SWA eviction (set `SWA_RATIO=0.025` for `26,112` tokens / `-4.0 GiB` if VRAM-tight).
    - `--enable-metrics` and `--enable-cache-report` are enabled by default for Prometheus scraping (`/metrics`) and OpenAI `cached_tokens` reporting.
-   - Prefill CUDA graphs stay **ON** (57 wave-aligned buckets up to `7936`, 6.86 GiB).
+   - Prefill CUDA graphs stay **ON** (57 wave-aligned buckets up to `7936`, 7.64 GiB).
    - `KV12S_SETTLE=shared` (v2.9.5) builds packed-KV verify settle page candidates once across all 8 global visits (77 fewer CUDA launches per decode step, bit-identical).
 
 ---
@@ -41,20 +41,22 @@ The upstream recipe targets DGX Spark (GB10, `sm_121`, ARM64, 128 GiB unified LP
 
 Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, **280 W** power cap, driver `620.73.04`, x86_64) against the original unmodified stock DSpark serving baseline (pinned image `lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de`, zero overlays, zero kernel modifications):
 
-### Serving & Decode Benchmarks vs Stock Baseline
+### Serving & Decode Benchmarks vs Matched Stock Baseline
 
-| Metric | Stock Baseline | SM120 v2 Recipe (`17b5ad0`) | Delta |
+Measured on the identical [`bench/ab_compare.py`](bench/ab_compare.py) prompt suite (`1eb24da` unmodified stock DSpark baseline vs `17b5ad0` SM120 v2 recipe, all medians from `ab_compare.py` JSON):
+
+| Metric | Stock Baseline (Matched DSpark) | SM120 v2 Recipe (`17b5ad0`) | Delta |
 |---|---:|---:|---:|
-| **Global KV Capacity** | 524,288 tok | **1,048,576 tok** (24.28 GiB) | **2.0×** |
-| **Target SWA KV** | 52,352 tok (8.0 GiB) | **52,352 tok (8.00 GiB)** (`SWA_RATIO=0.05`) | 1.0× (`0.025` = `-4.0 GiB`) |
-| **Draft KV Pool** | 2.40 GiB | **0.22 GiB** (11,648 tok) | **-2.18 GiB** |
-| **Prefill CUDA Graphs** | ON (7.58 GiB @ 16K) | **ON (7.64 GiB @ 7936)** | 57 wave-aligned buckets |
-| **Inkling VRAM** | 56.1 GiB | **67.3 GiB** (`63.3` @ `SWA=0.025`) | 2× global KV |
-| **c1 Code (`T=0`, 256 tok)** | 203.5 tok/s (49 ms) | **335.2 tok/s** (365 peak, 41–45 ms) | **+64.7% (1.65×)** |
-| **c1 Reasoning (`T=0.8`, 256 tok)** | 265.5 tok/s (49 ms) | **455.5 tok/s** (498 peak, 39–54 ms) | **+71.6% (1.72×)** |
-| **c1 ~10K Cold Prefill** | 14,478 tok/s (0.699 s) | **23,547 tok/s** (**0.430 s**, peak **23,880** / **0.424 s**) | **+62.6% (1.63×)** |
-| **c1 Decode After 10K** | 309.9 tok/s | **320.8 tok/s** (344 peak) | **+3.5%** |
-| **c4 Concurrent (`T=0`, 4×256)** | 478.8 agg tok/s | **697.2 agg tok/s** (1.47 s) | **+45.6% (1.46×)** |
+| **Global KV Capacity** | 524,288 tok | **1,048,576 tok** (`24.28 GiB`) | **2.0×** |
+| **Target SWA KV** | 52,352 tok (`8.00 GiB`) | **52,352 tok (`8.00 GiB`)** (`SWA_RATIO=0.05`) | 1.0× (`0.025` = `-4.0 GiB`) |
+| **Draft KV Pool** | `2.40 GiB` | **`0.22 GiB`** (`11,648` tok ring) | **-2.18 GiB** |
+| **Prefill CUDA Graphs** | ON (`7.31 GiB` @ 8K) | **ON (`7.64 GiB` @ 7936)** | 57 wave-aligned buckets |
+| **Inkling VRAM** | `56.0 GiB` | **`67.3 GiB`** (`63.3` @ `SWA=0.025`) | +11.3 GiB (2× global KV) |
+| **c1 Code (`T=0`, 256 tok)** | `236.9 tok/s` (`263.1` peak, 43 ms) | **`333.4 tok/s`** (`365.1` peak, 45 ms) | **+40.7% (1.41×)** |
+| **c1 Reasoning (`T=0.8`, 256 tok)** | `318.0 tok/s` (`324.0` peak, 52 ms) | **`481.6 tok/s`** (`498.3` peak, 47 ms) | **+51.4% (1.51×)** |
+| **c1 ~10K Cold Prefill** | `14,111 tok/s` (`0.718 s`) | **`23,417 tok/s`** (**`0.433 s`**, peak **`23,880` / `0.424 s`**) | **+65.9% (1.66×)** |
+| **c1 Decode After 10K** | `249.8 tok/s` | **`316.1 tok/s`** (`344.1` peak) | **+26.5% (1.27×)** |
+| **c4 Concurrent (`T=0`, 4×256)** | `556.9 agg tok/s` (`1.839 s`) | **`697.2 agg tok/s`** (**`1.469 s`**) | **+25.2% (1.25×)** |
 
 ### Long-Context Cold Prefill & Decode (Matched Prompts, 280 W)
 
@@ -62,15 +64,16 @@ Measured using [`bench/ab_compare.py`](bench/ab_compare.py) (`--needle-240k`, ze
 
 | Prompt | Stock Prefill | SM120 v2 Prefill (`17b5ad0`) | Speedup | SM120 v2 Decode |
 |---:|---:|---:|---:|---:|
-| **14.7K** | 1.04 s (14,084 tok/s) | **0.621 s (23,603 tok/s)** | **1.68× (+67.6%)** | **325 tok/s** |
-| **29.3K** | 2.20 s (13,294 tok/s) | **1.272 s (23,000 tok/s)** | **1.73× (+73.0%)** | **280 tok/s** |
-| **58.5K** | 4.92 s (11,880 tok/s) | **2.813 s (20,785 tok/s)** | **1.75× (+75.0%)** | **290 tok/s** |
-| **116.9K** | 12.12 s (9,641 tok/s) | **6.835 s (17,098 tok/s)** | **1.77× (-5.29 s)** | **241 tok/s** |
-| **239.5K** | 35.99 s (6,656 tok/s) | **19.367 s (12,367 tok/s)** | **1.86× (-16.62 s)** | **198 tok/s** |
-| **238K Needle** | — | **19.380 s (12,283 tok/s) — PASS** | `ALPHA-9003-9472` | **206 tok/s** |
+| **14.7K** | `1.041 s` (`14,084 tok/s`) | **`0.621 s` (`23,603 tok/s`)** | **1.68× (+67.6%)** | **`325 tok/s`** |
+| **29.3K** | `2.201 s` (`13,294 tok/s`) | **`1.272 s` (`23,000 tok/s`)** | **1.73× (+73.0%)** | **`280 tok/s`** |
+| **58.5K** | `4.921 s` (`11,880 tok/s`) | **`2.813 s` (`20,785 tok/s`)** | **1.75× (+75.0%)** | **`290 tok/s`** |
+| **116.9K** | `12.121 s` (`9,641 tok/s`) | **`6.835 s` (`17,098 tok/s`)** | **1.77× (-5.29 s)** | **`241 tok/s`** |
+| **239.5K** | `35.985 s` (`6,656 tok/s`) | **`19.367 s` (`12,367 tok/s`)** | **1.86× (-16.62 s)** | **`198 tok/s`** |
+| **238K Needle** | — | **`19.380 s` (`12,283 tok/s`) — PASS** | `ALPHA-9003-9472` | **`206 tok/s`** |
 
 - **Recent prefill gains (`d6349e5` → `17b5ad0`):** Fixing `inkling_mx8dense` hook ordering (`59a4f28`, unlocking 3-source MXFP8 `qkvr`) plus Sprint B's bit-exact `pfuse`/`phoist` & `inkling_attn` improvements (`17b5ad0`: 2-pass `resnorm_q1`, `row_warps=8`, MLP split-down, `SPLIT_D=3`, hoisted `SP/SI/BP/BI`, exact `n_req - 1` grid) cut cold prefill latency a further **-2.8% to -6.8%** across 10K–240K (`14.7K`: `0.66 → 0.621 s`; `58.5K`: `2.96 → 2.813 s`; `116.9K`: `7.10 → 6.835 s`; `239.5K`: `19.91 → 19.367 s`). In thermal-matched heat-soaked (`83–84°C`, 280 W) back-to-back A/B against `c09506a`, Sprint B alone delivered **+7.3%** at 19.9K, **+3.3%** at 79.5K, and **+1.4%** at 158.9K.
-- **Stock baseline:** Unmodified SGLang DSpark (BF16 KV, 524K capacity, 8-token speculative drafter vs ~85–100 tok/s raw autoregressive decode).
+- **Decode step rate & speculative variance:** `c1` runs at a steady **~78 verify steps/s (`12.8 ms/step`)** on both short and 10K contexts (vs ~50 steps/s stock). Reported `tok/s = steps/s × accept_len` varies with DFlash2 acceptance (`~5.35` on code/reasoning → `333–498 tok/s`, vs `~2.9–4.3` on the 10K/long-context synthetic needle prompts where the mid-document passkey sits outside DFlash2's 2,048-token sliding draft window and `longctx` decodes only 64 tokens per sample).
+- **Stock baseline:** Unmodified SGLang DSpark (BF16 KV, 524K capacity, 8-token full-context speculative drafter vs ~85–100 tok/s raw autoregressive decode).
 - **SM120 v2 defaults:** DFlash2 + lossless `kv12s` (`24,864 B/tok`, `BLOCK_N=64`, `KV12S_BF16_SCRATCH=auto` eliding 2.03 GiB BF16 scratch) + `inkling_mx8dense` unified `qkvr` dedup (`-491 MB` bit-exact) + K-mean smoothed MXFP8 `QK+PV` (`MIN_Q=128`) + `INKLING_WIDE_SPLITK="qkvr=4,wo=8,head=1"` (`+6.0%` on `c4` vs auto split-K) + `SWA_RATIO=0.05` (`52,352` SWA tokens) + `--enable-metrics` / `--enable-cache-report`.
 - **Accuracy:** `inkling_kv12s` is bit-identical to BF16 (46/46 unit tests PASS; watermarks: stage 1–4/18, overflow 0/2048, fallback 0/64). Needle-in-a-haystack verified **verbatim PASS** with smoothed `INKLING_ATTN_MXFP8_QK=1` at 920–1.56K, 58.5K, 117K, and 238K (`ALPHA-9003-9472`, `19.38 s` TTFT). Set `INKLING_ATTN_MXFP8_QK=0` for exact BF16 `QK^T` (`22.59 s` / `10,602 tok/s` at 239.5K).
 - **Stability & power:** `inkling_phoist` passes its 144-call startup self-test; `inkling_scodes` runs bitwise warm-up checks; GPU stays within the 280 W Max-Q cap and returns to `P8` idle (~17–20 W) within ~25 s.
