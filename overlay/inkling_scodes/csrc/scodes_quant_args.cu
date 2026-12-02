@@ -274,14 +274,14 @@ __global__ void __launch_bounds__(160, 8) scodes_swiglu_quant_1152_with_args_ker
       for (int i = 0; i < 4; ++i) {
         float g = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__bfloat162float(p0[2 * i]), scale)));
         float u = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__bfloat162float(p0[2 * i + 1]), scale)));
-        v[i] = capped_swiglu_exact(g, u, gamma, gate_cap, up_cap);
+        v[i] = __bfloat162float(__float2bfloat16_rn(capped_swiglu_exact(g, u, gamma, gate_cap, up_cap)));
         bm = fmaxf(bm, fabsf(v[i]));
       }
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         float g = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__bfloat162float(p1[2 * i]), scale)));
         float u = __bfloat162float(__float2bfloat16_rn(__fmul_rn(__bfloat162float(p1[2 * i + 1]), scale)));
-        v[4 + i] = capped_swiglu_exact(g, u, gamma, gate_cap, up_cap);
+        v[4 + i] = __bfloat162float(__float2bfloat16_rn(capped_swiglu_exact(g, u, gamma, gate_cap, up_cap)));
         bm = fmaxf(bm, fabsf(v[4 + i]));
       }
     }
