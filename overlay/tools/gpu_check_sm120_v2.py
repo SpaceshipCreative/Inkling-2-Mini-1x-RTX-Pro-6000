@@ -449,10 +449,11 @@ def test_moefuse(dev, flush, reps):
         torch.cuda.synchronize()
         if T == 1024:
             am_err = (am2_ref - am2_f).abs().max().item()
+            rel_am_err = am_err / max(am2_ref.abs().max().item(), 1e-6)
             val_eq = (v2_ref == v2_f).float().mean().item() * 100.0
             e2e_cos = cos_sim(out2_e2e, out2_ref)
-            check("moefuse_w13_zero_smem_acc", am_err < 1e-1 and val_eq > 95.0 and e2e_cos > 0.999,
-                  f"amax_err={am_err:.2e} val_eq={val_eq:.2f}% e2e_cos={e2e_cos:.6f}")
+            check("moefuse_w13_zero_smem_acc", rel_am_err < 1e-2 and val_eq > 95.0 and e2e_cos > 0.999,
+                  f"rel_amax_err={rel_am_err:.2e} amax_err={am_err:.2e} val_eq={val_eq:.2f}% e2e_cos={e2e_cos:.6f}")
             for name, got in (("noswap128", out2_m0), ("swap64", out2_m1), ("swap128", out2_m2)):
                 c = cos_sim(got, out2_ref)
                 err = (got.float() - out2_ref.float()).abs().max().item()
