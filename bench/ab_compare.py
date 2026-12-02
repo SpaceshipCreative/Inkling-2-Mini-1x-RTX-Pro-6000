@@ -109,8 +109,14 @@ def main():
     ap.add_argument("--model", default="thinkingmachines/Inkling-2-Mini")
     ap.add_argument("--label", required=True)
     ap.add_argument("--seed-offset", type=int, default=0)
+    ap.add_argument("--quick-decode", action="store_true",
+                    help="Skip 14.7K-239.5K long-context prompts for fast decode-knob A/B sweeps")
+    ap.add_argument("--needle-240k", action="store_true",
+                    help="Run a dedicated ~239.5K needle-in-a-haystack verbatim passkey check (max_tokens=384)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if not args.url.endswith("/v1/chat/completions"):
+        args.url = args.url.rstrip("/") + "/v1/chat/completions"
 
     print(f"=== Matched Benchmark: {args.label} ===", flush=True)
     # Warmup
@@ -152,11 +158,30 @@ def main():
 
     # 5. Long-context cold prefill + decode (14.7K -> 239.5K)
     longctx = []
-    for idx, w in enumerate([5000, 10000, 20000, 40000, 82000], 1):
-        seed = 6100 + args.seed_offset + idx
-        r = run_req(args.url, args.model, make_prose(w, seed), 64, 0.0)
-        longctx.append(r)
-        print(f"  longctx {r['prompt_tokens']:7d} tok: ttft={r['ttft_s']:6.3f}s prefill={r['prefill_tps']:8.1f} dec={r['decode_tps']:6.1f}", flush=True)
+    if not args.quick_decode:
+        for idx, w in enumerate([5000, 10000, 20000, 40000, 82000], 1):
+            seed = 6100 + args.seed_offset + idx
+            r = run_req(args.url, args.model, make_prose(w, seed), 64, 0.0)
+            longctx.append(r)
+            print(f"  longctx {r['prompt_tokens']:7d} tok: ttft={r['ttft_s']:6.3f}s prefill={r['prefill_tps']:8.1f} dec={r['decode_tps']:6.1f}", flush=True)
+
+    needle_240k = None
+    if args.needle_240k:
+        seed = 9003 + args.seed_offset
+        expected = f"ALPHA-{seed}-9472"
+        r = run_req(args.url, args.model, make_prose(81500, seed), 384, 0.0)
+        ok = expected in r["content"]
+        needle_240k = {
+            "prompt_tokens": r["prompt_tokens"],
+            "expected": expected,
+            "pass": ok,
+            "ttft_s": r["ttft_s"],
+            "prefill_tps": r["prefill_tps"],
+            "decode_tps": r["decode_tps"],
+            "content": r["content"][:240],
+        }
+        print(f"  needle 240K ({r['prompt_tokens']} tok): {'PASS' if ok else 'FAIL'} expected={expected} "
+              f"ttft={r['ttft_s']:.3f}s dec={r['decode_tps']:.1f} content={r['content'][:120]!r}", flush=True)
 
     summary = {
         "label": args.label,
@@ -180,6 +205,7 @@ def main():
             }
             for r in longctx
         ],
+        **({"needle_240k": needle_240k} if needle_240k is not None else {}),
     }
     with open(args.out, "w") as f:
         json.dump(summary, f, indent=2)

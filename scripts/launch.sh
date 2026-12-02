@@ -42,23 +42,30 @@ MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-512}"
 MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-7936}"
 PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-4 8 12 16 20 24 28 32 48 64 80 96 112 128 144 160 176 192 208 224 240 256 288 320 352 384 416 448 480 512 576 640 704 768 832 896 960 1024 1280 1536 1792 2048 2304 2560 2816 3072 3328 3584 3968 4608 5120 5632 6144 6656 7168 7680 7936}"
 MAX_JOBS="${MAX_JOBS:-8}"
-# Upstream v2.9.5-v2.9.8 + SM120 v2 kernel knobs (override any env var to A/B test):
+# Upstream v2.9.5-v2.9.8 + SM120 v2 kernel & calibration knobs (override any env var to A/B test):
 KV12S_SETTLE="${KV12S_SETTLE:-shared}"             # shared (77 fewer launches/step, exact), 1 (batched), or 0
-KV12S_INKERNEL_BIAS="${KV12S_INKERNEL_BIAS:-0}"    # opt-in: 1 = in-kernel rel_bias in global kv12s verify partials
-VATTN_BIAS_MIN_TOKENS="${VATTN_BIAS_MIN_TOKENS:-33}"  # set to 1 alongside KV12S_INKERNEL_BIAS=1 to test at c1-c4
+KV12S_INKERNEL_BIAS="${KV12S_INKERNEL_BIAS:-1}"    # 1 = in-kernel rel_bias in global kv12s verify at c5+ (zero cost at c1-c4 when VATTN_BIAS_MIN_TOKENS=33)
+VATTN_BIAS_MIN_TOKENS="${VATTN_BIAS_MIN_TOKENS:-33}"  # keep >=33: c1-c4 (<=32 tok) stay on fast fused attention_prologue; c5+ use in-kernel bias
 KV12S_SPLIT_MULT="${KV12S_SPLIT_MULT:-2}"          # split-KV SM multiplier (2=measured optimal on 188 SMs)
-KV12S_BLOCK_N="${KV12S_BLOCK_N:-64}"               # 64 (+20.4% bs=1, +8.8% bs=4 on SM120, exact), 0=stock(32)
-DFLASH_CTX8="${DFLASH_CTX8:-0}"                    # opt-in: 1 = b12x MXFP8 drafter context projections, 0 = BF16
-DFLASH_FUSED_ACCEPT="${DFLASH_FUSED_ACCEPT:-0}"    # opt-in: 1 = sparse-q fused sampled accept (T > 0 workloads)
+KV12S_BLOCK_N="${KV12S_BLOCK_N:-64}"               # 64 (+9.7% @ 239K decode, +8.1% bs=4 on SM120, exact), 0=stock(32)
+DFLASH_CTX8="${DFLASH_CTX8:-0}"                    # opt-in: 1 = b12x MXFP8 drafter context projections (mutually exclusive with DFLASH_AUX_GRAPH=1)
+DFLASH_AUX_GRAPH="${DFLASH_AUX_GRAPH:-0}"          # opt-in: 1 = SGLANG_OPT_DFLASH_AUX_GRAPH=1 (graph-captured BF16 draft append; disables CTX8)
+DFLASH_FUSED_ACCEPT="${DFLASH_FUSED_ACCEPT:-0}"    # opt-in: 1 = sparse-q fused sampled accept (T > 0 workloads, exact same law)
 DFLASH_FUSED_MIN_BS="${DFLASH_FUSED_MIN_BS:-4}"    # smallest batch served by sparse-q fused accept
-INKLING_PADX="${INKLING_PADX:-0}"                  # opt-in: 1 = skip MoE work on padded graph rows (c5+ batches)
-INKLING_MOE2_MXFP8="${INKLING_MOE2_MXFP8:-none}"   # none, or SM120-swept MXFP8 tile spec for layers 20-23
-INKLING_MOEFUSE_W2_MODE="${INKLING_MOEFUSE_W2_MODE:-auto}"  # auto (swap64<=1792, swap128<=3072, noswap above) | noswap | swap64 | swap128
-INKLING_MOEFUSE_W13="${INKLING_MOEFUSE_W13:-0}"    # opt-in: 1 = zero-SMEM fused w13+swiglu+quant_known_amax
+INKLING_PADX="${INKLING_PADX:-1}"                  # 1 = exact phantom-expert skip for padded graph rows (zero overhead at c1-c8, faster c9+)
+INKLING_MOE2_MXFP8="${INKLING_MOE2_MXFP8:-none}"   # none, or SM120-swept MXFP8 tile spec for layers 20-23 (from calibrate_sm120.py)
+INKLING_MOEFUSE_W2_MODE="${INKLING_MOEFUSE_W2_MODE:-auto}"  # auto (swap64<=2048, noswap<=5120, swap128>5120) | noswap | swap64 | swap128
+INKLING_MOEFUSE_W13="${INKLING_MOEFUSE_W13:-0}"    # ruled out on SM120 (-10..-35% vs TMA w13 + fast_swiglu_quant_1152); keep 0
+INKLING_PICO12_WK="${INKLING_PICO12_WK:-16}"       # K-warps/CTA for pico12 GEMV (sweep 4/8/16 via calibrate_sm120.py)
 INKLING_PICO12_WO_MT="${INKLING_PICO12_WO_MT:-2}"  # 2=default (1 wave of 144 CTAs beats mt=1 at M=16 on 188 SMs), 1=force mt=1
-INKLING_PICO12_STACK1_FUSE="${INKLING_PICO12_STACK1_FUSE:-0}"  # opt-in: 1 = fused 1-launch stack1 at M <= 8
-INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-}"     # optional override, e.g. "wo=4,qkvr=1,head=1"
-INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"  # optional override, e.g. "qkvr=96,wo=32,head=256"
+INKLING_PICO12_STACK1_KV_MT="${INKLING_PICO12_STACK1_KV_MT:-1}"  # stack1 k/v range n-tiles/warp (1 or 2)
+INKLING_PICO12_STACK1_FUSE="${INKLING_PICO12_STACK1_FUSE:-0}"    # opt-in: 1 = fused 1-launch stack1 at M <= 8
+INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-}"     # SM120 override, e.g. "qkvr=1,wo=4,head=1" (from calibrate_sm120.py)
+INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"  # SM120 override, e.g. "qkvr=96,wo=32,head=256" (from calibrate_sm120.py)
+INKLING_DFLASH_PCOPY_MIN_CTX="${INKLING_DFLASH_PCOPY_MIN_CTX:-8192}"  # minimum prompt tokens before prompt-copy drafts activate
+INKLING_DFLASH_HOT_N="${INKLING_DFLASH_HOT_N:-65536}"                 # hot-vocab rows for draft candidate head (32768..65536)
+DFCAP="${DFCAP:-}"                                 # opt-in verify cap policy (e.g. dfpolicy:/path/to/sm120.json or fixed:K)
+INKLING_NOEXP="${INKLING_NOEXP:-0}"                # opt-in (requires DFCAP): 1 = skip MoE expert reads on capped dead verify rows
 MM="${MM:-0}"                                      # opt-in (v2.9.8): 1 = multimodal image input on kv12s, 0 = text-only
 MM_MAX_IMAGE_TOKENS="${MM_MAX_IMAGE_TOKENS:-16384}"
 MM_INFLIGHT_TOKENS="${MM_INFLIGHT_TOKENS:-16384}"
@@ -83,11 +90,20 @@ fi
 OPT_ENV=()
 [[ -n "$INKLING_WIDE_SPLITK" ]] && OPT_ENV+=(-e INKLING_WIDE_SPLITK="$INKLING_WIDE_SPLITK")
 [[ -n "$INKLING_WIDE_MAX_M_KIND" ]] && OPT_ENV+=(-e INKLING_WIDE_MAX_M_KIND="$INKLING_WIDE_MAX_M_KIND")
+if [[ "$DFLASH_AUX_GRAPH" == "1" ]]; then
+  OPT_ENV+=(-e SGLANG_OPT_DFLASH_AUX_GRAPH=1)
+fi
 if [[ "$DFLASH_FUSED_ACCEPT" == "1" ]]; then
   OPT_ENV+=(-e INKLING_DFLASH_FUSED_ACCEPT=1 -e INKLING_DFLASH_FUSED_MIN_BS="$DFLASH_FUSED_MIN_BS")
 fi
 if [[ "$INKLING_PADX" == "1" ]]; then
   OPT_ENV+=(-e INKLING_PADX=1)
+fi
+if [[ -n "$DFCAP" ]]; then
+  OPT_ENV+=(-e INKLING_VERIFY_CAP="$DFCAP")
+  if [[ "$INKLING_NOEXP" == "1" ]]; then
+    OPT_ENV+=(-e INKLING_NOEXP=1)
+  fi
 fi
 
 docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
@@ -123,7 +139,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_ATTN_W8_FROM=1 \
   -e INKLING_ATTN_CACHE_PROJP="${INKLING_ATTN_CACHE_PROJP:-1}" \
   -e INKLING_ATTN_MXFP8_PV="${INKLING_ATTN_MXFP8_PV:-1}" \
-  -e INKLING_ATTN_MXFP8_QK="${INKLING_ATTN_MXFP8_QK:-0}" \
+  -e INKLING_ATTN_MXFP8_QK="${INKLING_ATTN_MXFP8_QK:-1}" \
   -e INKLING_ATTN_MXFP8_QK_SMOOTH="${INKLING_ATTN_MXFP8_QK_SMOOTH:-1}" \
   -e INKLING_ATTN_MXFP8_DIRECT_KV12S="${INKLING_ATTN_MXFP8_DIRECT_KV12S:-1}" \
   -e INKLING_PREFILL=qkvr_split,bias_layout,quant_once,partial_bf16 \
@@ -138,7 +154,9 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_PFUSE_MLP_BM1=16 \
   -e INKLING_PROLOGUE=1 \
   -e INKLING_PICO12=dense,lmhead,stack1 \
+  -e INKLING_PICO12_WK="$INKLING_PICO12_WK" \
   -e INKLING_PICO12_WO_MT="$INKLING_PICO12_WO_MT" \
+  -e INKLING_PICO12_STACK1_KV_MT="$INKLING_PICO12_STACK1_KV_MT" \
   -e INKLING_PICO12_STACK1_FUSE="$INKLING_PICO12_STACK1_FUSE" \
   -e INKLING_WIDE=dense,lmhead \
   -e INKLING_WIDE_SCOPE=verify \
@@ -150,6 +168,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_SCODES=1 \
   -e INKLING_SCODES_MAX_TOKENS=768 \
   -e INKLING_DFLASH_BYTES=mx8,mx8w,hot8 \
+  -e INKLING_DFLASH_HOT_N="$INKLING_DFLASH_HOT_N" \
   -e INKLING_DFLASH_CTX8="$DFLASH_CTX8" \
   -e INKLING_DRAFT_HOTVOCAB_FILE=/opt/inkling-overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json \
   -e INKLING_DFLASH_PREFIX_TAIL=2048 \
@@ -157,7 +176,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_DFLASH_TAIL_SNAPSHOTS=8 \
   -e INKLING_DFLASH_TAIL_DEFER=1 \
   -e INKLING_DFLASH_PCOPY=12 \
-  -e INKLING_DFLASH_PCOPY_MIN_CTX=8192 \
+  -e INKLING_DFLASH_PCOPY_MIN_CTX="$INKLING_DFLASH_PCOPY_MIN_CTX" \
   -e INKLING_PROMPT_TOUCH=1 \
   -e INKLING_RSFIX=1 \
   "${OPT_ENV[@]}" \
