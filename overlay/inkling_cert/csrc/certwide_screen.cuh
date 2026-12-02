@@ -63,8 +63,8 @@ __global__ void __launch_bounds__(kThreads) k_screen_wide(
   const int m16 = (M + 15) / 16;
   const bool live_tile = nt < V / 8;
   const uint8_t* qw = q + (size_t)(live_tile ? nt : 0) * kSteps * kTileBytes;
-  const float r0 = live_tile ? __ldg(radius + n) : 0.f;
-  const float r1 = live_tile ? __ldg(radius + n + 1) : 0.f;
+  const float2 r2 = live_tile ? __ldg(reinterpret_cast<const float2*>(radius + n)) : make_float2(0.f, 0.f);
+  const float r0 = r2.x, r1 = r2.y;
 
   auto issue_x = [&](int step) {
     auto* dst = work + (step % Stages) * kStage;
@@ -81,15 +81,16 @@ __global__ void __launch_bounds__(kThreads) k_screen_wide(
   float sum[MR][4] = {};
   issue_x(0);
   if constexpr (Stages == 3) issue_x(1);
+  // Prefetch step-0 weights before entering the K-loop so step + 1 DRAM reads overlap with MR MMAs!
+  uint2 nib = live_tile ? dsk::ldg_stream64(qw + 8 * lane) : make_uint2(0, 0);
+  uint32_t high = live_tile ? dsk::ldg_stream32(qw + 256 + 4 * lane) : 0;
   for (int group = 0; group < kGroups; ++group) {
-    const float s0 = live_tile ? half_to_float_u16(__ldg(sc + (size_t)group * V + n)) : 0.f;
-    const float s1 = live_tile ? half_to_float_u16(__ldg(sc + (size_t)group * V + n + 1)) : 0.f;
+    const uint32_t s2 = live_tile ? __ldg(reinterpret_cast<const uint32_t*>(sc + (size_t)group * V + n)) : 0u;
+    const float s0 = half_to_float_u16((uint16_t)(s2 & 0xFFFFu));
+    const float s1 = half_to_float_u16((uint16_t)(s2 >> 16));
     float partial[MR][4] = {};
     for (int u = 0; u < kStepsPerGroup; ++u) {
       const int step = group * kStepsPerGroup + u;
-      const uint8_t* base = qw + step * kTileBytes;
-      const uint2 nib = live_tile ? dsk::ldg_stream64(base + 8 * lane) : make_uint2(0, 0);
-      const uint32_t high = live_tile ? dsk::ldg_stream32(base + 256 + 4 * lane) : 0;
       asm volatile("cp.async.wait_group %0;" :: "n"(Stages - 2) : "memory");
       __syncthreads();
       // This stage was last read by the previous step, which has now
@@ -99,6 +100,12 @@ __global__ void __launch_bounds__(kThreads) k_screen_wide(
         uint32_t b[8];
 #pragma unroll
         for (int p = 0; p < 8; ++p) b[p] = six_pair(p < 4 ? nib.x : nib.y, high, p);
+        // nib/high are now dead -> prefetch step + 1 weights reusing the same registers across the MMA loop!
+        if (step + 1 < kSteps) {
+          const uint8_t* next_base = qw + (step + 1) * kTileBytes;
+          nib = dsk::ldg_stream64(next_base + 8 * lane);
+          high = dsk::ldg_stream32(next_base + 256 + 4 * lane);
+        }
         const uint8_t* xb = work + (step % Stages) * kStage;
         const int off = ((2 * t) ^ ((g & 1) << 2)) * 16;
 #pragma unroll
@@ -106,11 +113,16 @@ __global__ void __launch_bounds__(kThreads) k_screen_wide(
           if (j >= m16) break;
           const auto* a = reinterpret_cast<const uint4*>(xb + (j * 16 + g) * kRowBytes + off);
           const auto* a2 = reinterpret_cast<const uint4*>(xb + (j * 16 + g + 8) * kRowBytes + off);
-          const uint4 a0 = a[0], a1 = a[1], a20 = a2[0], a21 = a2[1];
-          dsk::mma_bf16(partial[j], a0.x, a20.x, a0.y, a20.y, b[0], b[1]);
-          dsk::mma_bf16(partial[j], a0.z, a20.z, a0.w, a20.w, b[2], b[3]);
-          dsk::mma_bf16(partial[j], a1.x, a21.x, a1.y, a21.y, b[4], b[5]);
-          dsk::mma_bf16(partial[j], a1.z, a21.z, a1.w, a21.w, b[6], b[7]);
+          {
+            const uint4 a0 = a[0], a20 = a2[0];
+            dsk::mma_bf16(partial[j], a0.x, a20.x, a0.y, a20.y, b[0], b[1]);
+            dsk::mma_bf16(partial[j], a0.z, a20.z, a0.w, a20.w, b[2], b[3]);
+          }
+          {
+            const uint4 a1 = a[1], a21 = a2[1];
+            dsk::mma_bf16(partial[j], a1.x, a21.x, a1.y, a21.y, b[4], b[5]);
+            dsk::mma_bf16(partial[j], a1.z, a21.z, a1.w, a21.w, b[6], b[7]);
+          }
         }
       }
     }

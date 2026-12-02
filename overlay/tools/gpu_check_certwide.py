@@ -788,9 +788,10 @@ def main():
         parser.error("a CUDA-enabled GB10 and the SGLang image are required")
     device = torch.device("cpu" if args.cpu_count else f"cuda:{torch.cuda.current_device()}")
     if not args.cpu_count:
-        if torch.cuda.get_device_capability(device) != (12, 1):
-            parser.error("the tensor-core qualification requires SM121")
-        print(f"qualifying {torch.cuda.get_device_name(device)}, SM121, torch {torch.__version__}, "
+        cap = torch.cuda.get_device_capability(device)
+        if cap[0] != 12:
+            parser.error("the tensor-core qualification requires SM12x")
+        print(f"qualifying {torch.cuda.get_device_name(device)}, SM{cap[0]}{cap[1]}, torch {torch.__version__}, "
               f"CUDA {torch.version.cuda}, screen stages above 128 rows: {args.screen_stages}", flush=True)
         cert_ext = prebuild(args.build_timeout)
         memory = DeviceMemory(device)
