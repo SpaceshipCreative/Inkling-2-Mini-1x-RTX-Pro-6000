@@ -120,6 +120,7 @@ fi
 NSYS_CMD_STR="${NSYS_FLAGS[*]}"
 
 echo "Launching temporary profiling container '$PROF_NAME'..."
+ADMIN_API_KEY="${ADMIN_API_KEY:-nsys-prof-$(date +%s)-$$}"
 NAME="$PROF_NAME" \
 RESTART_POLICY="no" \
 HOST="$HOST" \
@@ -127,12 +128,13 @@ PORT="$PORT" \
 PROFILE_DIR="$PROFILE_OUT_DIR" \
 NSYS_HOST_DIR="$NSYS_HOST_DIR" \
 NSYS_CMD="$NSYS_CMD_STR" \
-  "$SCRIPT_DIR/launch.sh"
+  "$SCRIPT_DIR/launch.sh" --admin-api-key "$ADMIN_API_KEY"
 
 # 4. Run workload scenarios (in a background-checked loop so container crashes surface fast)
 WORKLOAD_ARGS=(
   --base-url "http://${HOST}:${PORT}"
   --model "$SERVED_MODEL_NAME"
+  --admin-api-key "$ADMIN_API_KEY"
   --out-dir "$PROFILE_OUT_DIR"
   --scenarios "$SCENARIOS"
   --decode-steps "$DECODE_STEPS"

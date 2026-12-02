@@ -320,7 +320,7 @@ def _patch_attn(attn_mod, parts, cfg):
 
 def _hook_weight_pack(parts):
     """Pre-pack qkvr/o_proj weights right after load_weights so CUDA graph capture always hits packed weights."""
-    from inkling_moe2 import _hook
+    from . import _hook
 
     def _wrap_model(model_mod):
         for cls_name in ("Inkling2LoopForConditionalGeneration", "Inkling2ForConditionalGeneration", "Inkling2CausalLLM"):
@@ -380,7 +380,7 @@ def install() -> bool:
         "min_single": int(os.environ.get("INKLING_MX8DENSE_MIN_SINGLE", "1792") or 1792),
         "min_oproj": int(os.environ.get("INKLING_MX8DENSE_MIN_OPROJ", "2048") or 2048),
     }
-    from inkling_moe2 import _hook
+    from . import _hook
 
     _hook.when_imported(
         "sglang.srt.models.inkling_common.inkling2_attn",

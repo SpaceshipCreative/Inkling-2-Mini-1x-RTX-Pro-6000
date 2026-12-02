@@ -54,6 +54,27 @@ SUBSYSTEM_RULES: list[tuple[str, re.Pattern[str]]] = [
         ),
     ),
     (
+        "moe_glue (route/quant)",
+        re.compile(
+            r"scodes_group_gemm_args|nvfp4_quantize_routed|nvfp4_swiglu_quantize_routed|"
+            r"_route_metadata|_route_topk|_gather_routed|_remap_mask_kernel|silu_and_mul|"
+            r"permute_tokens|unpermute",
+            re.I,
+        ),
+    ),
+    (
+        "moe_gemm (NVFP4/MXFP8)",
+        re.compile(
+            r"GroupProblemShape|SM120BlockScaled|cute_sm12x_gemm|grouped_gemm|group_gemm|"
+            r"BlockScaled.*Group|bmm_fp4|moe_|fused_moe",
+            re.I,
+        ),
+    ),
+    (
+        "mx8dense/b12x (MXFP8)",
+        re.compile(r"b12x|dense_blockscaled_gemm|mxf8|mx8|fp8_blockwise|nvfp8", re.I),
+    ),
+    (
         "pico12/wide (BF16x)",
         re.compile(
             r"k_gemv16|k_wide\b|k_bf16x_|k_tile_bf16|k_decode\b|k_validate_certwide",
@@ -70,35 +91,33 @@ SUBSYSTEM_RULES: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "dflash (drafter/w8)",
-        re.compile(r"k_w8gemv|dflash|hotvocab|_stats_kernel|_mass_kernel|_race_kernel", re.I),
+        re.compile(r"k_w8gemv|dflash|hotvocab|_mass_kernel|_race_kernel", re.I),
     ),
     (
-        "pfuse/prologue/norm",
+        "pfuse/phoist/ctrl",
         re.compile(
-            r"_loop_mix|_loop_stats|_resnorm_kernel|_sconv_residual|_controller_down_split|"
-            r"_qkvr_split_gemv|prologue|causal_conv|short_conv|rmsnorm|rms_norm|fused_add_rms",
+            r"_mix1_hoist_kernel|_stats_dest_kernel|_down_visit_kernel|_bank_stats_kernel|"
+            r"_controller_mix|_controller_down|_controller_norm|_loop_mix|_loop_stats|"
+            r"_resnorm_kernel|_sconv_residual|_qkvr_split_gemv|inkling2_attn_res|"
+            r"rmsnorm|rms_norm|fused_add_rms",
             re.I,
         ),
     ),
     (
-        "moe_gemm (NVFP4/MoE)",
+        "attn_glue (sconv/gate/kv)",
         re.compile(
-            r"scodes_group_gemm|nvfp4|fp4|mxf4|grouped_gemm|group_gemm|BlockScaled.*Group|"
-            r"moe_|fused_moe|topk|routing|permute_tokens|unpermute|_remap_mask_kernel|silu_and_mul",
+            r"_attention_prologue|prologue|inkling2_sconv|sconv_kernel|short_conv|causal_conv|"
+            r"_combine_gate_sink_kernel|store_kvcache_kernel|inkling2_qk_l2_clip",
             re.I,
         ),
-    ),
-    (
-        "mx8dense/b12x (MXFP8)",
-        re.compile(r"b12x|mxf8|mx8|block_scaled|fp8_blockwise|nvfp8", re.I),
     ),
     (
         "fa4/flashattn",
-        re.compile(r"flash_fwd|fmha|flash::|flashinfer|fa4|BatchDecode|BatchPrefill", re.I),
+        re.compile(r"flash_fwd|fmha|flash::|fa4|BatchDecode|BatchPrefill", re.I),
     ),
     (
-        "cublas/cutlass_dense",
-        re.compile(r"nvjet|cublas|cutlass::|gemm|gemv|splitK", re.I),
+        "cublas/bf16_gemm",
+        re.compile(r"nvjet|cublas|cutlass_80_|cutlass::|gemm|gemv|splitK", re.I),
     ),
     (
         "elementwise/reduce/copy",
@@ -119,9 +138,53 @@ def classify_kernel(name: str) -> str:
     return "other"
 
 
+def _summarize_cutlass_moe(full: str) -> str | None:
+    """Turn giant CUTLASS 3.x grouped/block-scaled template names into compact, distinct labels."""
+    if "GroupProblemShape" not in full and "SM120BlockScaled" not in full:
+        return None
+    tags = []
+    if "FusedW2Combine" in full:
+        tags.append("FusedW2Combine")
+    elif "SM120BlockScaled" in full:
+        tags.append("SM120BlockScaled")
+    else:
+        tags.append("GroupGemm")
+    if "float_e2m1" in full or "nv_float4" in full or "mx_float4" in full:
+        tags.append("fp4")
+    elif "float_e4m3" in full or "mx_float8" in full:
+        tags.append("fp8")
+    if "scodes" in full.lower():
+        tags.append("scodes")
+    # Extract first cute::tuple<cute::C<M>, cute::C<N>, cute::C<K>> tile shape
+    m = re.search(
+        r"C<(?:\(int\)\s*)?(\d+)>\s*,\s*(?:cute::)?C<(?:\(int\)\s*)?(\d+)>\s*,\s*(?:cute::)?C<(?:\(int\)\s*)?(\d+)>",
+        full,
+    )
+    if m:
+        tags.append(f"{m.group(1)}x{m.group(2)}x{m.group(3)}")
+    else:
+        # Fallback for numeric template params like SM120BlockScaledBuilder<128, 8, ...>
+        m2 = re.search(r"SM120BlockScaled\w*<([^>]{1,36})>", full)
+        if m2:
+            nums = re.findall(r"\d+", m2.group(1))
+            if nums:
+                tags.append("x".join(nums[:4]))
+    if "SwapAB" in full or "RowMajor" in full and "ColumnMajor" in full:
+        if "SwapAB" in full:
+            tags.append("swapAB")
+    if "Pingpong" in full:
+        tags.append("pingpong")
+    elif "Cooperative" in full:
+        tags.append("coop")
+    return "cutlass:" + "_".join(tags)
+
+
 def shorten_kernel_name(name: str, max_len: int = 72) -> str:
     """Strip noisy C++ namespaces/parameter lists while keeping template discriminators legible."""
     s = name.strip()
+    summary = _summarize_cutlass_moe(s)
+    if summary is not None:
+        return summary
     # Strip trailing argument list "(...)" at top-level parens
     depth = 0
     cut = len(s)
@@ -149,9 +212,13 @@ def shorten_kernel_name(name: str, max_len: int = 72) -> str:
 
 def suggest_ncu_regex(name: str) -> str:
     """Return a clean token suitable for `ncu --kernel-name regex:<token>`."""
-    s = shorten_kernel_name(name, max_len=120)
-    # Grab the main identifier before '<'
-    head = s.split("<", 1)[0].split("::")[-1].strip()
+    for tok in ("FusedW2Combine", "SM120BlockScaled", "GroupProblemShape"):
+        if tok in name:
+            return tok
+    s = name.strip()
+    if s.startswith("void "):
+        s = s[5:].strip()
+    head = s.split("(", 1)[0].split("<", 1)[0].split("::")[-1].strip()
     head = re.sub(r"[^A-Za-z0-9_]", "", head)
     return head or "kernel"
 

@@ -53,9 +53,16 @@ def make_prose(n_words: int, seed: int) -> str:
     )
 
 
-def http_json(url: str, payload: dict | None = None, timeout: float = 60.0) -> tuple[int, str]:
+def http_json(
+    url: str,
+    payload: dict | None = None,
+    timeout: float = 60.0,
+    bearer: str | None = None,
+) -> tuple[int, str]:
     data = json.dumps(payload).encode() if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if payload is not None else "GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -164,21 +171,22 @@ def stop_gpu_telemetry(proc: subprocess.Popen | None) -> None:
         fh.close()
 
 
-def trigger_start_profile(base_url: str, payload: dict) -> tuple[int, str]:
-    code, body = http_json(f"{base_url}/start_profile", payload=payload, timeout=30.0)
+def trigger_start_profile(base_url: str, payload: dict, admin_key: str | None = None) -> tuple[int, str]:
+    code, body = http_json(f"{base_url}/start_profile", payload=payload, timeout=30.0, bearer=admin_key)
     if code != 200:
         print(f"  [warn] /start_profile returned {code}: {body[:200]}", flush=True)
     return code, body
 
 
-def trigger_stop_profile(base_url: str) -> tuple[int, str]:
-    return http_json(f"{base_url}/stop_profile", payload={}, timeout=60.0)
+def trigger_stop_profile(base_url: str, admin_key: str | None = None) -> tuple[int, str]:
+    return http_json(f"{base_url}/stop_profile", payload={}, timeout=60.0, bearer=admin_key)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:30000")
     ap.add_argument("--model", default="thinkingmachines/Inkling-2-Mini")
+    ap.add_argument("--admin-api-key", default=os.environ.get("ADMIN_API_KEY", ""), help="Bearer token for /start_profile")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument(
         "--scenarios",
@@ -194,6 +202,7 @@ def main() -> None:
     args = ap.parse_args()
 
     base_url = args.base_url.rstrip("/")
+    admin_key = args.admin_api_key or None
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
@@ -228,7 +237,7 @@ def main() -> None:
                     "activities": ["CUDA_PROFILER"],
                     "start_step": args.decode_start_step,
                     "num_steps": args.decode_steps,
-                })
+                }, admin_key=admin_key)
                 res = run_chat(
                     base_url,
                     args.model,
@@ -237,7 +246,7 @@ def main() -> None:
                     temperature=0.0,
                 )
                 # Ensure range is closed even if generation finished early
-                trigger_stop_profile(base_url)
+                trigger_stop_profile(base_url, admin_key=admin_key)
                 metrics = res
                 print(
                     f"  c1_decode: ptok={res['prompt_tokens']} ctok={res['completion_tokens']} "
@@ -250,7 +259,7 @@ def main() -> None:
                     "activities": ["CUDA_PROFILER"],
                     "start_step": args.decode_start_step,
                     "num_steps": args.decode_steps,
-                })
+                }, admin_key=admin_key)
                 t0 = time.perf_counter()
                 with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                     futs = [
@@ -266,7 +275,7 @@ def main() -> None:
                     ]
                     runs = [f.result() for f in futs]
                 wall = time.perf_counter() - t0
-                trigger_stop_profile(base_url)
+                trigger_stop_profile(base_url, admin_key=admin_key)
                 agg = sum(r["completion_tokens"] for r in runs) / max(wall, 1e-6)
                 metrics = {
                     "wall_s": round(wall, 4),
@@ -277,7 +286,7 @@ def main() -> None:
                 print(f"  c4_decode: wall={wall:.3f}s agg={agg:.1f} tok/s", flush=True)
 
             elif sc == "prefill_15k":
-                trigger_start_profile(base_url, {"activities": ["CUDA_PROFILER"]})
+                trigger_start_profile(base_url, {"activities": ["CUDA_PROFILER"]}, admin_key=admin_key)
                 res = run_chat(
                     base_url,
                     args.model,
@@ -285,7 +294,7 @@ def main() -> None:
                     max_tokens=16,
                     temperature=0.0,
                 )
-                trigger_stop_profile(base_url)
+                trigger_stop_profile(base_url, admin_key=admin_key)
                 metrics = res
                 print(
                     f"  prefill_15k: ptok={res['prompt_tokens']} ttft={res['ttft_s']:.3f}s "
@@ -294,7 +303,7 @@ def main() -> None:
                 )
 
             elif sc == "prefill_117k":
-                trigger_start_profile(base_url, {"activities": ["CUDA_PROFILER"]})
+                trigger_start_profile(base_url, {"activities": ["CUDA_PROFILER"]}, admin_key=admin_key)
                 res = run_chat(
                     base_url,
                     args.model,
@@ -302,7 +311,7 @@ def main() -> None:
                     max_tokens=16,
                     temperature=0.0,
                 )
-                trigger_stop_profile(base_url)
+                trigger_stop_profile(base_url, admin_key=admin_key)
                 metrics = res
                 print(
                     f"  prefill_117k: ptok={res['prompt_tokens']} ttft={res['ttft_s']:.3f}s "
@@ -311,7 +320,7 @@ def main() -> None:
                 )
 
             elif sc == "prefill_240k":
-                trigger_start_profile(base_url, {"activities": ["CUDA_PROFILER"]})
+                trigger_start_profile(base_url, {"activities": ["CUDA_PROFILER"]}, admin_key=admin_key)
                 res = run_chat(
                     base_url,
                     args.model,
@@ -319,7 +328,7 @@ def main() -> None:
                     max_tokens=16,
                     temperature=0.0,
                 )
-                trigger_stop_profile(base_url)
+                trigger_stop_profile(base_url, admin_key=admin_key)
                 metrics = res
                 print(
                     f"  prefill_240k: ptok={res['prompt_tokens']} ttft={res['ttft_s']:.3f}s "
@@ -350,7 +359,7 @@ def main() -> None:
             "start_step": 2,
             "num_steps": 10,
             "activities": ["CPU", "GPU"],
-        })
+        }, admin_key=admin_key)
         res = run_chat(
             base_url,
             args.model,
