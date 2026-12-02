@@ -1169,7 +1169,7 @@ def run_checks(args):
     device = torch.device("cuda", torch.cuda.current_device())
     print(f"Torch {torch.__version__}, Triton {triton.__version__}, {torch.cuda.get_device_name(device)}", flush=True)
     total = torch.cuda.get_device_properties(device).total_memory
-    torch.cuda.set_per_process_memory_fraction(min(1, 20 * GIB / total), device)
+    torch.cuda.set_per_process_memory_fraction(min(1.0, 20 * GIB / total), device)
     generator = torch.Generator(device=device).manual_seed(1221)
     peaks = [0, 0]
     spilling = []
@@ -1253,8 +1253,8 @@ def main():
     args = parser.parse_args()
     if min(args.reps or 0, args.prefill_reps) < 0 or min(args.timeout_seconds, args.build_timeout_seconds) <= 0:
         parser.error("sample counts must be nonnegative and deadlines must be positive")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1):
-        parser.exit(status=1, message="The packed KV GPU check requires GB10 (SM121).\n")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+        parser.exit(status=1, message="The packed KV GPU check requires Blackwell SM12x (SM120/SM121).\n")
     if args.worker:
         run_checks(args)
         return

@@ -2,6 +2,7 @@
 
 from functools import partial
 import os
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import torch
@@ -14,6 +15,51 @@ from .storage import CAP, CHUNK, DIM, EXP_LO, PAGE, STAGE_MASK, STAGE_SHIFT, val
 _SPLIT_MULT = int(os.environ.get("INKLING_KV12S_SPLIT_MULT", "2") or 2)
 _BLOCK_N_OVERRIDE = int(os.environ.get("INKLING_KV12S_BLOCK_N", "0") or 0)
 _MAX_SPLITS = int(os.environ.get("INKLING_KV12S_MAX_SPLITS", "64") or 64)
+_USE_CUDA = os.environ.get("INKLING_KV12S_CUDA", "1").strip().lower() not in ("0", "off", "false", "no")
+_CUDA_EXT_CACHE = {}
+
+
+def _cuda_ext(device):
+    if not _USE_CUDA:
+        return None
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _CUDA_EXT_CACHE.get(idx)
+    if cached is not None:
+        return cached if cached is not False else None
+    major, _ = torch.cuda.get_device_capability(idx)
+    if major != 12:
+        _CUDA_EXT_CACHE[idx] = False
+        return None
+    from .build import load
+    ext = load(cache_dir=os.environ.get("INKLING_KV12S_CACHE") or None)
+    _CUDA_EXT_CACHE[idx] = ext
+    return ext
+
+
+def _can_use_cuda(ext, layer, q, page_table, seqused_k, cu_q, bias_or_r, proj, block_n):
+    if ext is None or block_n != 32 or q.shape[-1] != 128 or PAGE != 128:
+        return False
+    if q.dtype != torch.bfloat16 or bias_or_r.dtype != torch.bfloat16:
+        return False
+    if proj is not None and (proj.dtype != torch.bfloat16 or proj.shape[0] != 16):
+        return False
+    if page_table.dtype != torch.int32 or seqused_k.dtype != torch.int32:
+        return False
+    if cu_q is not None and cu_q.dtype != torch.int32:
+        return False
+    if (q.data_ptr() % 16 != 0 or (q.stride(0) * 2) % 16 != 0 or (q.stride(1) * 2) % 16 != 0
+            or layer.page_stride % 16 != 0 or layer.planes[2].data_ptr() % 16 != 0
+            or layer.stage.data_ptr() % 16 != 0 or layer.overflow.data_ptr() % 16 != 0):
+        return False
+    return True
+
+
+def _cuda_kernel_meta(ext, device, total_rows, inkernel_bias, pdl):
+    regs, local_bytes, shared_bytes, _ = ext.kernel_info(
+        device.index if device.index is not None else torch.cuda.current_device(),
+        total_rows, inkernel_bias, pdl,
+    )
+    return SimpleNamespace(n_regs=regs, n_spills=local_bytes, metadata=SimpleNamespace(shared=shared_bytes))
 
 
 def _select_config(batch, heads_k, qlen, span, sms):
@@ -755,6 +801,27 @@ def prepare_partials(layer, q, page_table, seqused_k, rel_bias, scale, *, config
         o.zero_()
         m.fill_(float("-inf"))
         l.zero_()
+    ext = _cuda_ext(q.device)
+    if _can_use_cuda(ext, layer, q, page_table, seqused_k, cu_q, rel_bias, None, block_n):
+        planes = _planes(layer)
+        cu_arg = cu_q if ragged else seqused_k
+        meta = _cuda_kernel_meta(ext, q.device, qlen * group, False, pdl) if resources is not None else None
+
+        def cuda_launch():
+            ext.partials_cuda(
+                q, *planes, page_table, seqused_k, cu_arg, rel_bias, None, o, m, l,
+                float(scale), layer.page_stride, layer.pages, heads_k, qlen, group,
+                rel_bias.shape[-1], splits, ragged, pdl,
+            )
+            return meta
+
+        if resources is not None:
+            mw = 1 if qlen * group <= 16 else 2
+            resources.update(backend="cuda_sm120", query_tile=mw * 16, key_load_tile=32, num_warps=2,
+                             num_stages=2, key_tile=block_n, splits=splits,
+                             query_tiles=triton.cdiv(qlen * group, mw * 16))
+        return cuda_launch, (o, m, l)
+
     launch = partial(
         _packed_partials[(batch * heads_k, splits, query_tiles)],
         q, *_planes(layer), page_table, seqused_k, cu_q if ragged else seqused_k,
@@ -823,6 +890,22 @@ def inkernel_bias_partials(layer, q, page_table, seqused_k, r, proj, scale, *, c
         o.zero_()
         m.fill_(float("-inf"))
         l.zero_()
+    ext = _cuda_ext(q.device)
+    if _can_use_cuda(ext, layer, q, page_table, seqused_k, cu_q, r, proj, block_n):
+        ext.partials_cuda(
+            q, *_planes(layer), page_table, seqused_k, cu_q if ragged else seqused_k,
+            r, proj, o, m, l, float(scale), layer.page_stride, layer.pages, heads_k, qlen, group,
+            extent, splits, ragged, pdl,
+        )
+        if resources is not None:
+            mw = 1 if qlen * group <= 16 else 2
+            meta = _cuda_kernel_meta(ext, q.device, qlen * group, True, pdl)
+            resources.update(backend="cuda_sm120", query_tile=mw * 16, key_load_tile=32, num_warps=2,
+                             num_stages=2, key_tile=block_n, splits=splits,
+                             query_tiles=triton.cdiv(qlen * group, mw * 16), wb=wb,
+                             registers=meta.n_regs, spills=meta.n_spills, shared_bytes=meta.metadata.shared)
+        return o, m, l
+
     kernel = _packed_inkernel_bias_partials[(batch * heads_k, splits, query_tiles)](
         q, *_planes(layer), page_table, seqused_k, cu_q if ragged else seqused_k,
         r, proj, o, m, l, scale, tokens,
