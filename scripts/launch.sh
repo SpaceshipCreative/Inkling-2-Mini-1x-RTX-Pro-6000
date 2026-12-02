@@ -46,8 +46,9 @@ MAX_JOBS="${MAX_JOBS:-8}"
 KV12S_SETTLE="${KV12S_SETTLE:-shared}"             # shared (77 fewer launches/step, exact), 1 (batched), or 0
 KV12S_INKERNEL_BIAS="${KV12S_INKERNEL_BIAS:-1}"    # 1 = in-kernel rel_bias in global kv12s verify at c5+ (zero cost at c1-c4 when VATTN_BIAS_MIN_TOKENS=33)
 VATTN_BIAS_MIN_TOKENS="${VATTN_BIAS_MIN_TOKENS:-33}"  # keep >=33: c1-c4 (<=32 tok) stay on fast fused attention_prologue; c5+ use in-kernel bias
+KV12S_CUDA="${KV12S_CUDA:-1}"                      # 1 = native SM120 CUDA bit-exact split-KV decode kernel (0 = Triton fallback)
 KV12S_SPLIT_MULT="${KV12S_SPLIT_MULT:-2}"          # split-KV SM multiplier (2=measured optimal on 188 SMs)
-KV12S_BLOCK_N="${KV12S_BLOCK_N:-64}"               # 64 (+9.7% @ 239K decode, +8.1% bs=4 on SM120, exact), 0=stock(32)
+KV12S_BLOCK_N="${KV12S_BLOCK_N:-0}"                # 0=stock(32, required for SM120 CUDA kernel); set 64 with KV12S_CUDA=0 for Triton BN=64
 KV12S_BF16_SCRATCH="${KV12S_BF16_SCRATCH:-auto}"   # auto ('none' when MXFP8_QK+DIRECT covers >=128 tok, reclaiming 2.03 GiB), full, k_only, or none
 INKLING_ATTN_MXFP8_MIN_Q="${INKLING_ATTN_MXFP8_MIN_Q:-128}"  # aligns with PREFILL_SCRATCH_MIN_TOKENS=128 so all scratch buckets use direct MXFP8
 INKLING_MOEFUSE_COMBINE_MIN_TOKENS="${INKLING_MOEFUSE_COMBINE_MIN_TOKENS:-769}"  # closes 769..1023 dead zone above INKLING_SCODES_MAX_TOKENS=768
@@ -157,6 +158,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_KV12S_POOL=static \
   -e INKLING_KV12S_DFLASH_SETTLE="$KV12S_SETTLE" \
   -e INKLING_KV12S_INKERNEL_BIAS="$KV12S_INKERNEL_BIAS" \
+  -e INKLING_KV12S_CUDA="$KV12S_CUDA" \
   -e INKLING_KV12S_SPLIT_MULT="$KV12S_SPLIT_MULT" \
   -e INKLING_KV12S_BLOCK_N="$KV12S_BLOCK_N" \
   -e INKLING_KV12S_OVERFLOW_HEADS=2048 \
