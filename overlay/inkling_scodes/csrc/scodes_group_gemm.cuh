@@ -74,9 +74,7 @@ __global__ void scodes_group_gemm_args(ElementA* A, ElementB* B, ElementSFA* SFA
   B_ptr[i] = safe_inc_ptr(B, static_cast<size_t>(m_offset) * static_cast<size_t>(k));
   A_ptr[i] = safe_inc_ptr(A, static_cast<size_t>(i) * static_cast<size_t>(n) * static_cast<size_t>(k));
   D_ptr[i] = safe_inc_ptr(D, static_cast<size_t>(m_offset) * static_cast<size_t>(n));
-  layout_SFA[i] = ScaleConfig::tile_atom_to_shape_SFA(
-      make_shape(static_cast<int>(sf_n), static_cast<int>(m), static_cast<int>(swizzled_k), 1));
-  // Stock weight scales: the SFA tensormap is never used for a copy; escape words are read from here.
+  // Stock weight scales: the SFA tensormap is removed; escape words are read directly from SFA_ptr[i].
   SFA_ptr[i] = safe_inc_ptr(SFA, static_cast<size_t>(i) * sf_n * sf_k);
   layout_SFB[i] = ScaleConfig::tile_atom_to_shape_SFB(
       make_shape(static_cast<int>(sf_n), static_cast<int>(m), static_cast<int>(swizzled_k), 1));
@@ -128,9 +126,9 @@ cudaError_t ScodesGroupGemm(ScodesArgs const& a) {
           sizeof(typename CollectiveEpilogue::SharedStorage))>,
       MainloopSchedule>::CollectiveOp;
   using CollectiveMainloop = typename WithScodes<StockMainloop>::type;
-  static_assert(sizeof(typename CollectiveMainloop::SharedStorage) <= sizeof(typename StockMainloop::SharedStorage),
-                "scodes mainloop must not need more shared memory than the stock one");
   using GemmKernel = cutlass::gemm::kernel::GemmUniversal<ProblemShape, CollectiveMainloop, CollectiveEpilogue, void>;
+  static_assert(GemmKernel::SharedStorageSize <= 99 * 1024,
+                "scodes kernel shared memory must fit within SM120 99 KiB limit without losing stages");
   using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
   using StrideA = typename Gemm::GemmKernel::InternalStrideA;
   using StrideB = typename Gemm::GemmKernel::InternalStrideB;
