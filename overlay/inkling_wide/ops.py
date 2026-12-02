@@ -24,10 +24,12 @@ NO_REGION = 2**31 - 1
 class Settings:
     min_m = 17  # rows of a call taken (plain calls; per source for stacked q/k/v calls)
     max_m = 256
-    # per weight kind: rows up to which wide beats cuBLAS on GB10 (gpu_check_wide, 2026-11-21, L2-cold): qkvr
-    # 1.02x at 96 rows (stacked 1.13x at 85 per source), wo_ud 1.06x at 32 / 1.00x at 48, the head 1.18x at 256
+    # per weight kind: optional lower/upper row caps (default upper caps match GB10; lower caps allow SM120
+    # narrow-kBN qkvr kernels to also serve M=1..16 while wo_ud keeps pico12 at M<=16)
+    min_m_kind = {}
     max_m_kind = {"qkvr": 96, "wo": 32, "head": 256}
     pdl = True
+    narrow = True  # SM120 narrow-kBN kernels + 2-kernel L2 split-K reduce for dense M <= 32
     fmt = "auto"  # auto: pico's coded copy when inkling_pico12 made one, else the raw weight; raw: always raw
     splitk = {}  # kind -> forced split-K slices (env INKLING_WIDE_SPLITK)
     sms = 48
@@ -75,15 +77,20 @@ def ctas_per_sm(m):
     return 2 if bucket(m) <= 4 else 1
 
 
-def choose_split(n, k, m, kind=None):
-    """Split-K slices for an [n, k] weight at m rows: forced per kind (INKLING_WIDE_SPLITK), else from the GB10 sweep
-    (gpu_check_wide --sweep, 2026-11-21): no split once the column blocks (128 rows each) cover the SMs (qkvr: 68
-    blocks, the head: 1571; every split measured slower); below that, enough slices for one CTA per SM up to 64
-    rows (wo_ud, 18 blocks: 3 slices; 4 measured within 2 %) and two thirds of that above (2 slices), where the
-    FP32 partials' traffic starts to cost more than idle SMs. The partials must fit in L2."""
+def choose_split(n, k, m, kind=None, stacked=False):
+    """Split-K slices for an [n, k] weight at m rows: forced per kind (INKLING_WIDE_SPLITK), else SM120 narrow
+    defaults on 128+ SM GPUs at M <= 32 (qkvr: S=1 plain / S=2 stacked at M=17..32; wo: S=6 at M=17..32), else
+    from the GB10 sweep (no split once 128-row column blocks cover the SMs; below that, enough slices for one CTA
+    per SM up to 64 rows and two thirds above). The partials must fit in L2."""
     nb = k // 64
     if kind is not None and kind in SET.splitk:
         return max(1, min(SET.splitk[kind], nb))
+    if SET.narrow and SET.sms >= 128 and m <= 32 and kind in ("qkvr", "wo"):
+        if m <= 16:
+            return 1
+        if kind == "wo":
+            return max(1, min(6, nb))
+        return max(1, min(2, nb))
     nblk = -(-n // BLOCK_N)
     if nblk >= SET.sms:
         return 1
@@ -120,9 +127,10 @@ class Wide:
         """FP32 partials the largest split call of min_m..max_m rows needs (0: never splits)."""
         need = 0
         for m in range(min_m, max_m + 1):
-            s = choose_split(self.n, self.k, m, self.kind)
-            if s > 1:
-                need = max(need, s * m * self.n)
+            for st in ((False, True) if self.kind == "qkvr" else (False,)):
+                s = choose_split(self.n, self.k, m, self.kind, stacked=st)
+                if s > 1:
+                    need = max(need, s * m * self.n)
         return need
 
     @property
@@ -194,7 +202,9 @@ def x_ok(x, k):
 def in_range(m, kind=None):
     if SET.scope == "verify" and not IN_SCOPE[0]:
         return False
-    return SET.min_m <= m <= min(SET.max_m, SET.max_m_kind.get(kind, SET.max_m))
+    lo = SET.min_m_kind.get(kind, SET.min_m)
+    hi = min(SET.max_m, SET.max_m_kind.get(kind, SET.max_m))
+    return lo <= m <= hi
 
 
 def weight_current(weight, entry):
@@ -236,7 +246,7 @@ def out_ok(out, m, entry, dtype, device):
 
 
 def gemm(x2, entry, out, m, x1=None, x2b=None, regions=(NO_REGION, NO_REGION, NO_REGION), roffs=(0, 0)):
-    s = choose_split(entry.n, entry.k, m, entry.kind)
+    s = choose_split(entry.n, entry.k, m, entry.kind, stacked=regions[0] < entry.n)
     EXT.gemm(
         x2, x2 if x1 is None else x1, x2 if x2b is None else x2b, m, entry.buf, entry.fmt, entry.n, entry.k,
         regions[0], regions[1], regions[2], roffs[0], roffs[1], out, s, WS["ws"], WS["cnt"], SET.pdl, SET.mt, SET.mg, SET.pfd,

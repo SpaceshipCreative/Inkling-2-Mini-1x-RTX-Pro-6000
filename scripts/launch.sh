@@ -67,8 +67,10 @@ INKLING_PICO12_WK="${INKLING_PICO12_WK:-16}"       # 16=verified fastest on 188 
 INKLING_PICO12_WO_MT="${INKLING_PICO12_WO_MT:-2}"  # 2=default (1 wave of 144 CTAs beats mt=1 at M=16 on 188 SMs), 1=force mt=1
 INKLING_PICO12_STACK1_KV_MT="${INKLING_PICO12_STACK1_KV_MT:-2}"  # 2=verified bit-identical win on SM120 (-2.0us @ M=8, -4.1us @ M=16)
 INKLING_PICO12_STACK1_FUSE="${INKLING_PICO12_STACK1_FUSE:-0}"    # ruled out on SM120 (35.4us vs 32.8us unfused kv_mt=2 at M=8); keep 0
-INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-qkvr=4,wo=8,head=1}" # SM120-calibrated (+6.0% c4: 710.5 vs 670.4 tok/s; fixes 188-SM s11 wo oversplit)
-INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"           # default qkvr=96,wo=32,head=256 (keeping wo=32 beats fallback at c4)
+INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-}"                       # empty = SM120 narrow auto (qkvr M<=16: S=1, M=17..32: S=2; wo M=17..32: S=6; head: S=1)
+INKLING_WIDE_MIN_M_KIND="${INKLING_WIDE_MIN_M_KIND:-qkvr=1}"         # qkvr=1 routes M=1..32 qkvr through SM120 narrow-kBN kernel (wo_ud M<=16 stays on pico12)
+INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"               # default qkvr=96,wo=32,head=256 (keeping wo=32 beats fallback at c4)
+INKLING_WIDE_NARROW="${INKLING_WIDE_NARROW:-1}"                      # 1 = SM120 narrow-kBN + 2-kernel L2 split-K reduce (0 = stock wide128)
 INKLING_DFLASH_PCOPY_MIN_CTX="${INKLING_DFLASH_PCOPY_MIN_CTX:-8192}"  # minimum prompt tokens before prompt-copy drafts activate
 INKLING_DFLASH_HOT_N="${INKLING_DFLASH_HOT_N:-65536}"                 # hot-vocab rows for draft candidate head (32768..65536)
 DFCAP="${DFCAP:-}"                                 # opt-in verify cap policy (e.g. dfpolicy:/path/to/sm120.json or fixed:K)
@@ -101,7 +103,9 @@ if [[ "$MM" == "1" ]]; then
 fi
 OPT_ENV=()
 [[ -n "$INKLING_WIDE_SPLITK" ]] && OPT_ENV+=(-e INKLING_WIDE_SPLITK="$INKLING_WIDE_SPLITK")
+[[ -n "$INKLING_WIDE_MIN_M_KIND" ]] && OPT_ENV+=(-e INKLING_WIDE_MIN_M_KIND="$INKLING_WIDE_MIN_M_KIND")
 [[ -n "$INKLING_WIDE_MAX_M_KIND" ]] && OPT_ENV+=(-e INKLING_WIDE_MAX_M_KIND="$INKLING_WIDE_MAX_M_KIND")
+OPT_ENV+=(-e INKLING_WIDE_NARROW="$INKLING_WIDE_NARROW")
 [[ -n "$INKLING_MX8DENSE_MIN_SINGLE" ]] && OPT_ENV+=(-e INKLING_MX8DENSE_MIN_SINGLE="$INKLING_MX8DENSE_MIN_SINGLE")
 [[ -n "$INKLING_MX8DENSE_MIN_SPLIT_QR" ]] && OPT_ENV+=(-e INKLING_MX8DENSE_MIN_SPLIT_QR="$INKLING_MX8DENSE_MIN_SPLIT_QR")
 [[ -n "$INKLING_MX8DENSE_MIN_SPLIT" ]] && OPT_ENV+=(-e INKLING_MX8DENSE_MIN_SPLIT="$INKLING_MX8DENSE_MIN_SPLIT")
