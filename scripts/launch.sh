@@ -48,18 +48,18 @@ KV12S_INKERNEL_BIAS="${KV12S_INKERNEL_BIAS:-1}"    # 1 = in-kernel rel_bias in g
 VATTN_BIAS_MIN_TOKENS="${VATTN_BIAS_MIN_TOKENS:-33}"  # keep >=33: c1-c4 (<=32 tok) stay on fast fused attention_prologue; c5+ use in-kernel bias
 KV12S_SPLIT_MULT="${KV12S_SPLIT_MULT:-2}"          # split-KV SM multiplier (2=measured optimal on 188 SMs)
 KV12S_BLOCK_N="${KV12S_BLOCK_N:-64}"               # 64 (+9.7% @ 239K decode, +8.1% bs=4 on SM120, exact), 0=stock(32)
-DFLASH_CTX8="${DFLASH_CTX8:-0}"                    # opt-in: 1 = b12x MXFP8 drafter context projections (mutually exclusive with DFLASH_AUX_GRAPH=1)
-DFLASH_AUX_GRAPH="${DFLASH_AUX_GRAPH:-0}"          # opt-in: 1 = SGLANG_OPT_DFLASH_AUX_GRAPH=1 (graph-captured BF16 draft append; disables CTX8)
-DFLASH_FUSED_ACCEPT="${DFLASH_FUSED_ACCEPT:-0}"    # opt-in: 1 = sparse-q fused sampled accept (T > 0 workloads, exact same law)
-DFLASH_FUSED_MIN_BS="${DFLASH_FUSED_MIN_BS:-4}"    # smallest batch served by sparse-q fused accept
-INKLING_PADX="${INKLING_PADX:-1}"                  # 1 = exact phantom-expert skip for padded graph rows (zero overhead at c1-c8, faster c9+)
-INKLING_MOE2_MXFP8="${INKLING_MOE2_MXFP8:-none}"   # none, or SM120-swept MXFP8 tile spec for layers 20-23 (from calibrate_sm120.py)
+DFLASH_CTX8="${DFLASH_CTX8:-0}"                    # ruled out on SM120 (b12x MXFP8 2.5x slower than BF16 on 1.8 TB/s GDDR7); keep 0
+DFLASH_AUX_GRAPH="${DFLASH_AUX_GRAPH:-0}"          # ruled out on SM120 (-8% c1 code, -16% c1 reasoning); keep 0
+DFLASH_FUSED_ACCEPT="${DFLASH_FUSED_ACCEPT:-0}"    # ruled out on SM120 for bs<=16 (Triton sparse-q 4.6-21x slower than dense); keep 0
+DFLASH_FUSED_MIN_BS="${DFLASH_FUSED_MIN_BS:-16}"   # smallest batch served if DFLASH_FUSED_ACCEPT=1
+INKLING_PADX="${INKLING_PADX:-0}"                  # opt-in ONLY for c9+ padded graphs (adds 192 MoE mask kernels/step -> -10% c1/c4 at MAX_RUNNING_REQUESTS=4)
+INKLING_MOE2_MXFP8="${INKLING_MOE2_MXFP8:-none}"   # none (stock FlashInfer heuristic already optimal on SM120 decode <=4096 rows)
 INKLING_MOEFUSE_W2_MODE="${INKLING_MOEFUSE_W2_MODE:-auto}"  # auto (swap64<=2048, noswap<=5120, swap128>5120) | noswap | swap64 | swap128
 INKLING_MOEFUSE_W13="${INKLING_MOEFUSE_W13:-0}"    # ruled out on SM120 (-10..-35% vs TMA w13 + fast_swiglu_quant_1152); keep 0
-INKLING_PICO12_WK="${INKLING_PICO12_WK:-16}"       # K-warps/CTA for pico12 GEMV (sweep 4/8/16 via calibrate_sm120.py)
+INKLING_PICO12_WK="${INKLING_PICO12_WK:-16}"       # 16=verified fastest on 188 SMs (2.55ms vs wk8 2.75ms vs wk4 3.10ms)
 INKLING_PICO12_WO_MT="${INKLING_PICO12_WO_MT:-2}"  # 2=default (1 wave of 144 CTAs beats mt=1 at M=16 on 188 SMs), 1=force mt=1
-INKLING_PICO12_STACK1_KV_MT="${INKLING_PICO12_STACK1_KV_MT:-1}"  # stack1 k/v range n-tiles/warp (1 or 2)
-INKLING_PICO12_STACK1_FUSE="${INKLING_PICO12_STACK1_FUSE:-0}"    # opt-in: 1 = fused 1-launch stack1 at M <= 8
+INKLING_PICO12_STACK1_KV_MT="${INKLING_PICO12_STACK1_KV_MT:-2}"  # 2=verified bit-identical win on SM120 (-2.0us @ M=8, -4.1us @ M=16)
+INKLING_PICO12_STACK1_FUSE="${INKLING_PICO12_STACK1_FUSE:-0}"    # ruled out on SM120 (35.4us vs 32.8us unfused kv_mt=2 at M=8); keep 0
 INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-}"     # SM120 override, e.g. "qkvr=1,wo=4,head=1" (from calibrate_sm120.py)
 INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"  # SM120 override, e.g. "qkvr=96,wo=32,head=256" (from calibrate_sm120.py)
 INKLING_DFLASH_PCOPY_MIN_CTX="${INKLING_DFLASH_PCOPY_MIN_CTX:-8192}"  # minimum prompt tokens before prompt-copy drafts activate

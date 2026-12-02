@@ -327,7 +327,14 @@ def calibrate_moe2_mxfp8(dev, flush, iters):
             idx = torch.arange(rows, device=dev, dtype=torch.int64) % u
             ids = pool[idx].view(t, TOPK)
             wts = torch.ones((t, TOPK), device=dev, dtype=torch.float32) / TOPK
-            _, dst2src, _, _, offsets, *_ = route_metadata(ids.flatten(), wts.flatten(), 0, E, E)
+            if rows <= 4096:
+                _, dst2src, _, _, offsets, *_ = route_metadata(ids.flatten(), wts.flatten(), 0, E, E)
+            else:
+                flat = ids.flatten().to(torch.int64)
+                dst2src = torch.argsort(flat, stable=True).to(torch.int32)
+                counts = torch.bincount(flat, minlength=E).to(torch.int32)
+                offsets = torch.zeros(E + 1, dtype=torch.int32, device=dev)
+                offsets[1:] = torch.cumsum(counts, dim=0)
             if name == "w13":
                 x = torch.randn((t, k), device=dev, generator=g).to(torch.bfloat16)
                 vals, sc = mxfp8_routed_quantize(x=x, dst2src=dst2src, top_k=TOPK, offsets=offsets)
