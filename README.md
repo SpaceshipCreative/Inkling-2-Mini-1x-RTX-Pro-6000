@@ -47,7 +47,7 @@ Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_
 | **Target SWA KV** | 52,352 tok (8.0 GiB) | **26,112 tok (4.0 GiB)** | **-4.0 GiB** |
 | **Draft KV Pool** | 2.40 GiB | **0.22 GiB** | **-2.18 GiB** |
 | **Prefill CUDA Graphs** | ON (7.58 GiB @ 16K) | **ON (6.86 GiB @ 7936)** | **-0.72 GiB** |
-| **Inkling VRAM** | 56.1 GiB | **66.8 GiB** | +10.7 GiB (2× KV) |
+| **Inkling VRAM** | 56.1 GiB | **64.0 GiB** | +7.9 GiB (2× KV) |
 | **c1 Code (`T=0`, 256 tok)** | 203.5 tok/s (49 ms) | **365.5 tok/s** (422 peak) | **+79.6% (1.80×)** |
 | **c1 Reasoning (`T=0.8`, 256 tok)** | 265.5 tok/s (49 ms) | **484.1 tok/s** (545 peak) | **+82.3% (1.82×)** |
 | **c1 ~10K Cold Prefill** | 14,478 tok/s (0.699 s) | **22,050 tok/s** (**0.460 s**) | **+52.3% (1.52×)** |
@@ -60,15 +60,15 @@ Measured back-to-back at 280 W using [`bench/ab_compare.py`](bench/ab_compare.py
 
 | Prompt | Stock Prefill | SM120 v2 Prefill | Speedup | SM120 v2 Decode |
 |---:|---:|---:|---:|---:|
-| **14.7K** | 1.04 s (14,084 tok/s) | **0.66 s (22,191 tok/s)** | **1.58× (+58%)** | **387 tok/s** |
-| **29.3K** | 2.20 s (13,294 tok/s) | **1.35 s (21,674 tok/s)** | **1.63× (+63%)** | **375 tok/s** |
-| **58.5K** | 4.92 s (11,880 tok/s) | **2.99 s (19,581 tok/s)** | **1.65× (+65%)** | **325 tok/s** |
-| **116.9K** | 12.12 s (9,641 tok/s) | **7.18 s (16,281 tok/s)** | **1.69× (-4.9 s)** | **252 tok/s** |
-| **239.5K** | 35.99 s (6,656 tok/s) | **20.14 s (11,895 tok/s)** | **1.79× (-15.9 s)** | **209 tok/s** |
+| **14.7K** | 1.04 s (14,084 tok/s) | **0.66 s (22,269 tok/s)** | **1.58× (+58%)** | **392 tok/s** |
+| **29.3K** | 2.20 s (13,294 tok/s) | **1.34 s (21,837 tok/s)** | **1.64× (+64%)** | **375 tok/s** |
+| **58.5K** | 4.92 s (11,880 tok/s) | **2.96 s (19,763 tok/s)** | **1.66× (+66%)** | **325 tok/s** |
+| **116.9K** | 12.12 s (9,641 tok/s) | **7.10 s (16,464 tok/s)** | **1.71× (-5.0 s)** | **252 tok/s** |
+| **239.5K** | 35.99 s (6,656 tok/s) | **19.91 s (12,028 tok/s)** | **1.81× (-16.1 s)** | **209 tok/s** |
 
 - **Stock baseline:** Unmodified SGLang DSpark (BF16 KV, 524K capacity, 8-token speculative drafter vs ~85–100 tok/s raw autoregressive decode).
-- **SM120 v2 defaults:** DFlash2 + lossless `kv12s` (`24,864 B/tok`, `BLOCK_N=64`, `KV12S_BF16_SCRATCH=auto` reclaiming ~2.03 GiB) + K-mean smoothed MXFP8 `QK+PV` with direct `kv12s` unpack + `INKLING_WIDE_SPLITK="qkvr=4,wo=8,head=1"` (`+6.0%` on `c4` vs auto split-K).
-- **Accuracy:** `inkling_kv12s` is bit-identical to BF16 (watermarks: stage 1–4/18, overflow 0/2048, fallback 0/64). Needle-in-a-haystack verified **verbatim PASS** with smoothed `INKLING_ATTN_MXFP8_QK=1` at 58.5K, 117K, and 238K (`ALPHA-9003-9472`, `20.08 s` TTFT). Set `INKLING_ATTN_MXFP8_QK=0` for exact BF16 `QK^T` (`22.59 s` / `10,602 tok/s` at 239.5K).
+- **SM120 v2 defaults:** DFlash2 + lossless `kv12s` (`24,864 B/tok`, `BLOCK_N=64`, `KV12S_BF16_SCRATCH=auto` eliding 2.03 GiB BF16 scratch) + `inkling_mx8dense` unified `qkvr` dedup (`-491 MB` bit-exact; `-3.33 GiB` total VRAM reclaimed to `64.0 GiB`) + K-mean smoothed MXFP8 `QK+PV` (`MIN_Q=128`) + `INKLING_WIDE_SPLITK="qkvr=4,wo=8,head=1"` (`+6.0%` on `c4` vs auto split-K).
+- **Accuracy:** `inkling_kv12s` is bit-identical to BF16 (46/46 unit tests PASS; watermarks: stage 1–4/18, overflow 0/2048, fallback 0/64). Needle-in-a-haystack verified **verbatim PASS** with smoothed `INKLING_ATTN_MXFP8_QK=1` at 920–1.56K, 58.5K, 117K, and 238K (`ALPHA-9003-9472`, `19.91 s` TTFT). Set `INKLING_ATTN_MXFP8_QK=0` for exact BF16 `QK^T` (`22.59 s` / `10,602 tok/s` at 239.5K).
 - **Stability & power:** `inkling_phoist` passes its 144-call startup self-test; `inkling_scodes` runs bitwise warm-up checks; GPU stays within the 280 W Max-Q cap and returns to `P8` idle (~17–20 W) within ~25 s.
 - **Verification, calibration & profiling tools:** `overlay/tools/gpu_check_sm120_v2.py` (kernel accuracy, CUDA-graph, and microbenchmark suite), `overlay/tools/calibrate_sm120.py` (cold-L2 SM120 sweep for `wide`, `pico12`, `moe2`, `mx8dense`, `ctx8`, and `dfaccept`), and `scripts/profile_nsys.sh` + `bench/analyze_nsys.py` (Nsight Systems profiler).
 
