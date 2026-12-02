@@ -52,16 +52,16 @@ DFLASH_CTX8="${DFLASH_CTX8:-0}"                    # ruled out on SM120 (b12x MX
 DFLASH_AUX_GRAPH="${DFLASH_AUX_GRAPH:-0}"          # ruled out on SM120 (-8% c1 code, -16% c1 reasoning); keep 0
 DFLASH_FUSED_ACCEPT="${DFLASH_FUSED_ACCEPT:-0}"    # ruled out on SM120 for bs<=16 (Triton sparse-q 4.6-21x slower than dense); keep 0
 DFLASH_FUSED_MIN_BS="${DFLASH_FUSED_MIN_BS:-16}"   # smallest batch served if DFLASH_FUSED_ACCEPT=1
-INKLING_PADX="${INKLING_PADX:-0}"                  # opt-in ONLY for c9+ padded graphs (adds 192 MoE mask kernels/step -> -10% c1/c4 at MAX_RUNNING_REQUESTS=4)
-INKLING_MOE2_MXFP8="${INKLING_MOE2_MXFP8:-none}"   # none (stock FlashInfer heuristic already optimal on SM120 decode <=4096 rows)
+INKLING_PADX="${INKLING_PADX:-0}"                  # opt-in ONLY for c9+ padded graphs (adds 192 MoE mask kernels/step at MAX_RUNNING_REQUESTS=4)
+INKLING_MOE2_MXFP8="${INKLING_MOE2_MXFP8:-12289-24576@2304x1152:tile_m=128,tile_n=128}"  # SM120-swept bit-exact +13.1% w2 @ T~2048; stock optimal elsewhere
 INKLING_MOEFUSE_W2_MODE="${INKLING_MOEFUSE_W2_MODE:-auto}"  # auto (swap64<=2048, noswap<=5120, swap128>5120) | noswap | swap64 | swap128
 INKLING_MOEFUSE_W13="${INKLING_MOEFUSE_W13:-0}"    # ruled out on SM120 (-10..-35% vs TMA w13 + fast_swiglu_quant_1152); keep 0
 INKLING_PICO12_WK="${INKLING_PICO12_WK:-16}"       # 16=verified fastest on 188 SMs (2.55ms vs wk8 2.75ms vs wk4 3.10ms)
 INKLING_PICO12_WO_MT="${INKLING_PICO12_WO_MT:-2}"  # 2=default (1 wave of 144 CTAs beats mt=1 at M=16 on 188 SMs), 1=force mt=1
 INKLING_PICO12_STACK1_KV_MT="${INKLING_PICO12_STACK1_KV_MT:-2}"  # 2=verified bit-identical win on SM120 (-2.0us @ M=8, -4.1us @ M=16)
 INKLING_PICO12_STACK1_FUSE="${INKLING_PICO12_STACK1_FUSE:-0}"    # ruled out on SM120 (35.4us vs 32.8us unfused kv_mt=2 at M=8); keep 0
-INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-}"     # SM120 override, e.g. "qkvr=1,wo=4,head=1" (from calibrate_sm120.py)
-INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"  # SM120 override, e.g. "qkvr=96,wo=32,head=256" (from calibrate_sm120.py)
+INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-qkvr=4,wo=8,head=1}" # SM120-calibrated (+6.0% c4: 710.5 vs 670.4 tok/s; fixes 188-SM s11 wo oversplit)
+INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"           # default qkvr=96,wo=32,head=256 (keeping wo=32 beats fallback at c4)
 INKLING_DFLASH_PCOPY_MIN_CTX="${INKLING_DFLASH_PCOPY_MIN_CTX:-8192}"  # minimum prompt tokens before prompt-copy drafts activate
 INKLING_DFLASH_HOT_N="${INKLING_DFLASH_HOT_N:-65536}"                 # hot-vocab rows for draft candidate head (32768..65536)
 DFCAP="${DFCAP:-}"                                 # opt-in verify cap policy (e.g. dfpolicy:/path/to/sm120.json or fixed:K)
@@ -69,6 +69,11 @@ INKLING_NOEXP="${INKLING_NOEXP:-0}"                # opt-in (requires DFCAP): 1 
 MM="${MM:-0}"                                      # opt-in (v2.9.8): 1 = multimodal image input on kv12s, 0 = text-only
 MM_MAX_IMAGE_TOKENS="${MM_MAX_IMAGE_TOKENS:-16384}"
 MM_INFLIGHT_TOKENS="${MM_INFLIGHT_TOKENS:-16384}"
+# Optional profiling hooks (used by scripts/profile_nsys.sh; inert by default):
+PROFILE_DIR="${PROFILE_DIR:-}"                     # host directory bind-mounted to /profiles
+NSYS_CMD="${NSYS_CMD:-}"                           # e.g. "nsys profile ..." prepended to python3 -m sglang.launch_server
+NSYS_HOST_DIR="${NSYS_HOST_DIR:-}"                 # optional host Nsight Systems root bind-mounted read-only at same path
+DOCKER_PRIVILEGED="${DOCKER_PRIVILEGED:-0}"        # 1 = pass --privileged (needed only for hardware counters when RmProfilingAdminOnly=1)
 
 DFLASH2_SHA256="14223ae2f3aa1d661da67cf0143ec33070d952a6e28a119e6cec64fcc0bebe50 sglang_inkling_dflash2.py
 d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa config.json
@@ -104,6 +109,20 @@ if [[ -n "$DFCAP" ]]; then
   if [[ "$INKLING_NOEXP" == "1" ]]; then
     OPT_ENV+=(-e INKLING_NOEXP=1)
   fi
+fi
+PROF_ARGS=()
+if [[ -n "$PROFILE_DIR" ]]; then
+  mkdir -p "$PROFILE_DIR"
+  PROF_ARGS+=(-v "${PROFILE_DIR}:/profiles" -e SGLANG_TORCH_PROFILER_DIR=/profiles/torch)
+fi
+if [[ -n "$NSYS_HOST_DIR" ]]; then
+  PROF_ARGS+=(-v "${NSYS_HOST_DIR}:${NSYS_HOST_DIR}:ro")
+fi
+if [[ -n "$NSYS_CMD" ]]; then
+  PROF_ARGS+=(-e NSYS_CMD="$NSYS_CMD")
+fi
+if [[ "$DOCKER_PRIVILEGED" == "1" ]]; then
+  PROF_ARGS+=(--privileged)
 fi
 
 docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
@@ -181,10 +200,12 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_RSFIX=1 \
   "${OPT_ENV[@]}" \
   "${MM_ENV[@]}" \
+  "${PROF_ARGS[@]}" \
   --entrypoint bash \
   "$IMAGE" \
   -c '(cd /draft && printf "%s\n" "$DFLASH2_SHA256" | sed "s/ /  /" | sha256sum -c --quiet -) || { echo "DFlash2 drafter sha256 mismatch" >&2; exit 1; }
-      python3 -I /draft/sglang_inkling_dflash2.py && exec python3 "$@"' dflash2 \
+      python3 -I /draft/sglang_inkling_dflash2.py || exit 1
+      if [[ -n "${NSYS_CMD:-}" ]]; then exec ${NSYS_CMD} python3 "$@"; else exec python3 "$@"; fi' dflash2 \
   -m sglang.launch_server \
     --model-path /model \
     --served-model-name "$SERVED_MODEL_NAME" \
