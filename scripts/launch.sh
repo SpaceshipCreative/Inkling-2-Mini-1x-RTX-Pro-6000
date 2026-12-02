@@ -33,7 +33,7 @@ GPU_DEVICE="${GPU_DEVICE:-all}"
 MEM_FRACTION="${MEM_FRACTION:-0.86}"
 MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-1048576}"
 CONTEXT_LENGTH="${CONTEXT_LENGTH:-524288}"
-SWA_RATIO="${SWA_RATIO:-0.025}"
+SWA_RATIO="${SWA_RATIO:-0.05}"  # ~52K SWA tokens at 1M global (~8 GiB); avoids multi-session SWA eviction (raise to 0.08-0.10 on dedicated GPU, or 0.025 if VRAM-tight)
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-4}"
 MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-512}"
 # 7936 = 62 * 128 aligns all four major prefill subsystems (global attention 1488 CTAs = 7.91 waves,
@@ -65,7 +65,7 @@ INKLING_MOEFUSE_W2_MODE="${INKLING_MOEFUSE_W2_MODE:-auto}"  # auto (swap64<=2048
 INKLING_MOEFUSE_W13="${INKLING_MOEFUSE_W13:-0}"    # ruled out on SM120 (-10..-35% vs TMA w13 + fast_swiglu_quant_1152); keep 0
 INKLING_PICO12_WK="${INKLING_PICO12_WK:-16}"       # 16=verified fastest on 188 SMs (2.55ms vs wk8 2.75ms vs wk4 3.10ms)
 INKLING_PICO12_WO_MT="${INKLING_PICO12_WO_MT:-2}"  # 2=default (1 wave of 144 CTAs beats mt=1 at M=16 on 188 SMs), 1=force mt=1
-INKLING_PICO12_QKVR_MT2="${INKLING_PICO12_QKVR_MT2:-1}"  # 1=allow mt=2 on qkvr N=8600 (538 CTAs vs 1075; bit-identical tail guard), 0=mt=1
+INKLING_PICO12_QKVR_MT2="${INKLING_PICO12_QKVR_MT2:-0}"  # 0=default (mt=1 faster at M=8 on SM120: 16.2us vs 17.9us due to 2-CTA/SM occupancy); 1=opt-in mt=2
 INKLING_PICO12_STACK1_KV_MT="${INKLING_PICO12_STACK1_KV_MT:-2}"  # 2=verified bit-identical win on SM120 (-2.0us @ M=8, -4.1us @ M=16)
 INKLING_PICO12_STACK1_FUSE="${INKLING_PICO12_STACK1_FUSE:-0}"    # ruled out on SM120 (35.4us vs 32.8us unfused kv_mt=2 at M=8); keep 0
 INKLING_CTRLFUSE="${INKLING_CTRLFUSE:-1}"          # 1=single-launch SM120 small-M fused loop controller (M<=64; replaces norm+down+mix)
@@ -251,6 +251,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
     --max-prefill-tokens "$MAX_PREFILL_TOKENS" \
     --cuda-graph-bs-prefill $PREFILL_GRAPH_BS \
     --enable-metrics \
+    --enable-cache-report \
     "${EXTRA[@]}" \
     --host 0.0.0.0 \
     --port 30000 \

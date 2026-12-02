@@ -105,7 +105,7 @@ def config_from_env(env=None):
     wk = _int_env(env, "INKLING_PICO12_WK", 16, 1, 16)
     pdl = _int_env(env, "INKLING_PICO12_PDL", 1, 0, 1)
     wo_mt = _int_env(env, "INKLING_PICO12_WO_MT", 2, 0, 2)  # 2=default (1 wave on 188 SMs), 1=force mt=1, 0=auto
-    qkvr_mt2 = _int_env(env, "INKLING_PICO12_QKVR_MT2", 1, 0, 1)  # 1=allow mt=2 on N=8600 (538 CTAs), 0=legacy mt=1
+    qkvr_mt2 = _int_env(env, "INKLING_PICO12_QKVR_MT2", 0, 0, 1)  # 0=default (mt=1 faster at M=8 on SM120), 1=opt-in mt=2
     kv_mt = _int_env(env, "INKLING_PICO12_STACK1_KV_MT", 1, 1, 2)
     fuse = _int_env(env, "INKLING_PICO12_STACK1_FUSE", 0, 0, 1)
     std = env.get("INKLING_PICO12_STD", "c++20").strip() or "c++20"
@@ -207,7 +207,7 @@ def _configure():
         ops.SET.max_m, ops.SET.stacked_max_m = cfg["max_m"], cfg["stacked_max_m"]
         ops.SET.wk, ops.SET.pdl = cfg["wk"], cfg["pdl"]
         ops.SET.wo_mt = cfg.get("wo_mt", 0)
-        ops.SET.qkvr_mt2 = cfg.get("qkvr_mt2", True)
+        ops.SET.qkvr_mt2 = cfg.get("qkvr_mt2", False)
         ops.SET.stack1 = "stack1" in STATE["levers"]
         ops.SET.stack1_kv_mt = cfg.get("stack1_kv_mt", 1)
         ops.SET.stack1_fuse = cfg.get("stack1_fuse", False)

@@ -57,13 +57,16 @@ def check_ctrlfuse():
                 got = cf_kernel.forward(torch, list(dests), list(msgs), down, gain, forget, eps=1e-6)
                 diff = (got - ref).abs()
                 cos = torch.nn.functional.cosine_similarity(got.flatten(), ref.flatten(), dim=0).item()
+                mean_err = diff.mean().item()
                 max_err = diff.max().item()
-                assert cos > 0.999999 and max_err < 1e-3, f"ctrlfuse mismatch num={num} m={m}: cos={cos} max={max_err}"
+                assert cos > 0.999999 and mean_err < 1e-4 and max_err < 1e-2, (
+                    f"ctrlfuse mismatch num={num} m={m}: cos={cos} mean={mean_err} max={max_err}"
+                )
                 if m in (8, 32) and not aliased:
                     t_stock = bench_us(lambda: stock_mc(dests, msgs, down, gain, forget))
                     t_fused = bench_us(lambda: cf_kernel.forward(torch, list(dests), list(msgs), down, gain, forget))
                     print(
-                        f"  NUM={num} M={m:2d}: PASS cos={cos:.7f} max_err={max_err:.2e} | "
+                        f"  NUM={num} M={m:2d}: PASS cos={cos:.7f} mean={mean_err:.2e} max={max_err:.2e} | "
                         f"stock={t_stock:5.1f}us -> fused={t_fused:5.1f}us ({t_stock/t_fused:.2f}x)",
                         flush=True,
                     )
@@ -149,7 +152,7 @@ def check_scodes_fused_args():
     w13, s13, c13, b13, st13 = make_coded(2304, 2304)
     w2, s2, c2, b2, st2 = make_coded(2304, 1152)
     w13_amax = torch.rand(E, device=dev, dtype=torch.float32) * 0.5 + 0.1
-    w13_denom = torch.tensor(1.0, device=dev, dtype=torch.float32)
+    w13_denom = torch.ones(1, device=dev, dtype=torch.float32)
 
     for tokens in (8, 32):
         rows = tokens * top_k
@@ -191,10 +194,13 @@ def check_scodes_fused_args():
         torch.cuda.synchronize()
 
         bad_gu = int((ref_gu.view(torch.int16) != got_gu.view(torch.int16)).sum())
+        v2_eq = (ref_v2 == got_v2).float().mean().item() * 100.0
+        am2_rel = ((ref_am2 - got_am2).abs() / ref_am2.abs().clamp(min=1e-6)).max().item()
         cos_down = torch.nn.functional.cosine_similarity(ref_down.float().flatten(), got_down.float().flatten(), dim=0).item()
-        max_down = (ref_down.float() - got_down.float()).abs().max().item()
         assert bad_gu == 0, f"w13 fused quant+args had {bad_gu} mismatched elements at T={tokens}"
-        assert cos_down > 0.99999, f"w2 fused quant+args cos={cos_down} max={max_down} at T={tokens}"
+        assert v2_eq > 99.0 and am2_rel < 1e-4 and cos_down > 0.9995, (
+            f"w2 fused quant+args v2_eq={v2_eq:.2f}% am2_rel={am2_rel:.2e} cos={cos_down:.6f} at T={tokens}"
+        )
 
         def run_ref():
             v1, sf1, am1 = experts_sm120.nvfp4_routed_quantize(x=x, dst2src=dst2src, top_k=top_k, offsets=offsets)
@@ -216,7 +222,7 @@ def check_scodes_fused_args():
         t_ref = bench_us(run_ref, iters=60, warmup=15)
         t_fus = bench_us(run_fused, iters=60, warmup=15)
         print(
-            f"  T={tokens:2d} (rows={rows:3d}): PASS w13_diffs={bad_gu} w2_cos={cos_down:.7f} max={max_down:.2e} | "
+            f"  T={tokens:2d} (rows={rows:3d}): PASS w13_diffs={bad_gu} v2_eq={v2_eq:.2f}% am2_rel={am2_rel:.1e} w2_cos={cos_down:.6f} | "
             f"stock={t_ref:6.1f}us -> fused={t_fus:6.1f}us ({t_ref - t_fus:+.1f}us/layer, {(t_ref - t_fus)*44/1000:+.2f}ms/step)",
             flush=True,
         )

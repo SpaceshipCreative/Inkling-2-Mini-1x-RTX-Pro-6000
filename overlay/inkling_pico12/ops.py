@@ -25,7 +25,7 @@ class Settings:
     wk = 16  # warps along K per CTA (pico's GemvCfg.wk; the probe's setting)
     pdl = True  # launch with programmatic stream serialization (as the probe did)
     wo_mt = 2  # 2 = default (1 wave of 144 CTAs on 188 SMs beats 2 waves of 288 at M=16), 1 = force mt=1, 0 = auto
-    qkvr_mt2 = True  # allow mt=2 on N % 16 == 8 (e.g. qkvr N=8600 -> 538 CTAs instead of 1075; bit-identical tail guard)
+    qkvr_mt2 = False  # opt-in mt=2 on N % 16 == 8 (bit-identical, but mt=1 is 9% faster at M=8 on 188 SMs)
     stack1 = False  # `stack1`: stacked calls of more than 16 rows read the one coded qkvr once (range kernels, no kv pack)
     stack1_kv_mt = 1  # n-tiles of 8 rows per warp in the stack1 k/v range call (2 needs k/v bounds that are multiples of 16)
     stack1_fuse = False  # stack1 at M <= 8 rows a source: the q and the k/v range in one launch (gemv_stacked)

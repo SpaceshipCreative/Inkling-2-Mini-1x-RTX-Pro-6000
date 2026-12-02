@@ -255,7 +255,7 @@ __global__ void __launch_bounds__(160, 8) scodes_swiglu_quant_1152_with_args_ker
   const int blk = tid >> 1;
   const int half = tid & 1;
   const bool active = blk < kBlocks;
-  const float rcp = __frcp_rn(__fmul_rn(1536.0f, *w_denom));
+  const float denom = __fmul_rn(1536.0f, *w_denom);
 
   const int row_end = s_offsets[experts];
   for (int row = s_offsets[0] + blockIdx.x; row < row_end; row += gridDim.x) {
@@ -263,7 +263,7 @@ __global__ void __launch_bounds__(160, 8) scodes_swiglu_quant_1152_with_args_ker
     float v[8];
     float bm = 0.f;
     if (active) {
-      const float scale = __fmul_rn(__fmul_rn(act_amax[row], w_amax[expert]), rcp);
+      const float scale = __fdiv_rn(__fmul_rn(act_amax[row], w_amax[expert]), denom);
       const float gamma = gammas[row];
       const uint4* src = reinterpret_cast<const uint4*>(gate_up + int64_t(row) * (2 * kN) + (blk * 16 + half * 8) * 2);
       const uint4 raw0 = __ldg(src);
