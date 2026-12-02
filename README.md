@@ -35,37 +35,43 @@ The upstream recipe targets DGX Spark (GB10, `sm_121`, ARM64, 128 GiB unified LP
 
 ---
 
-## Verified Results on RTX PRO 6000 Blackwell Max-Q (96 GiB, 280 W)
+## Verified Matched A/B Results on RTX PRO 6000 Blackwell Max-Q (96 GiB, 280 W)
 
-Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, 280 W power cap, driver `620.73.04`, x86_64) sharing the GPU with co-resident models, pinned image `lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de`:
+Tested live back-to-back on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, **280 W** power cap, driver `620.73.04`, x86_64) using the identical prompt suite ([`bench/ab_compare.py`](bench/ab_compare.py)) and pinned SGLang image `lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de`:
+- **Original Baseline**: unmodified stock `lmsysorg/sglang:inkling-2-mini` with `--speculative-algorithm DSPARK`, BF16 KV (`524,288` tokens), **zero overlays and zero kernel modifications** (`OVERLAY_LOG_HITS=0`).
+- **This Recipe**: DFlash2 + `inkling_kv12s` (`1,048,576` tokens, `KV12S_SETTLE=shared`) + SM 120 overlays (`inkling_attn` MXFP8-PV, `inkling_mx8dense`, `inkling_moefuse`, `inkling_moe2`, `inkling_scodes`, `inkling_pfuse`/`phoist`, `inkling_pico12`/`wide`/`cert`, `inkling_dfbytes`).
 
-| Metric | Original Baseline (Stock DSpark, BF16 KV, 524K) | This Recipe (DFlash2 + `kv12s` + SM120 Overlays) | Delta |
+### Serving & Decode Benchmarks (Matched Prompts, 280 W)
+
+| Metric | Original Baseline (Unmodified Stock DSpark, BF16 KV, 524K) | This Recipe (DFlash2 + `kv12s` + SM120 Overlays, 1M KV) | Delta |
 |---|---:|---:|---:|
 | **Lossless Global KV Capacity** | 524,288 tokens | **1,048,576 tokens** | **+100% (2.0×)** |
 | **Target SWA KV** | 52,352 tok (8.00 GiB) | **26,112 tok (4.00 GiB)** | **-4.00 GiB** |
 | **Draft KV Pool** | 2.40 GiB (scales w/ pool) | **0.22 GiB** (fixed ring) | **-2.18 GiB** |
-| **Prefill CUDA Graphs** | ON (7.58 GiB @ 16K) | **ON (6.86 GiB @ 7936)** | **-0.72 GiB** |
-| **Total Inkling VRAM** | 57,488 MiB | **66,896 MiB** (18.4 GiB GPU free) | +9.4 GiB for 2× KV |
-| **c1 Code Decode (`T=0`, 256 tok)** | 203.5 tok/s (TTFT 49 ms) | **330.8 tok/s** median / **395.4** peak (TTFT 44 ms) | **+63%** |
-| **c1 Sampled Reasoning (`T=0.8`, 256 tok)** | 265.5 tok/s (TTFT 49 ms) | **268.5 tok/s** median / **335.2** peak (TTFT 43 ms) | **+1% to +26%** |
-| **c1 ~10K Cold Prefill** | 14,478 tok/s (TTFT 0.699 s) | **21,383 tok/s** median / **21,394** peak (TTFT **0.473 s**) | **+48%** |
-| **c1 Decode After 10K Prefill** | 309.9 tok/s | **352.9 tok/s** median / **372.9** peak | **+14% to +20%** |
-| **c4 Concurrent (`T=0`, 256 tok × 4)** | 478.8 agg tok/s | **706.7 agg tok/s** | **+48%** |
+| **Prefill CUDA Graphs** | ON (7.31 GiB @ 8K) | **ON (6.86 GiB @ 7936)** | **-0.45 GiB** |
+| **Total Inkling VRAM** | 57,356 MiB | **66,896 MiB** (18.4 GiB GPU free) | +9.5 GiB for 2× KV |
+| **c1 Code Decode (`T=0`, 256 tok)** | 236.9 tok/s med / 263.1 peak (TTFT 43 ms) | **365.5 tok/s** med / **381.3** peak (TTFT 44 ms) | **+54.3% (1.54×)** |
+| **c1 Sampled Reasoning (`T=0.8`, 256 tok)** | 318.0 tok/s med / 324.0 peak (TTFT 52 ms) | **390.2 tok/s** med / **444.7** peak (TTFT 45 ms) | **+22.7% (+37.3% peak)** |
+| **c1 ~10K Cold Prefill** | 14,111 tok/s (TTFT 0.718 s) | **21,605 tok/s** (TTFT **0.469 s**) | **+53.1% (1.53×)** |
+| **c1 Decode After 10K Prefill (256 tok)** | 249.8 tok/s | **303.9 tok/s** | **+21.7%** |
+| **c4 Concurrent (`T=0`, 256 tok × 4)** | 556.9 agg tok/s (1.839 s) | **739.7 agg tok/s** (**1.384 s**) | **+32.8% (1.33×)** |
 
-### Long-Context Cold Prefill (280 W Cap, Unique-Prose Prompts)
+### Long-Context Cold Prefill (Matched Unique-Prose Prompts, 280 W)
 
-| Prompt Length | TTFT | Prefill Throughput | Decode Throughput | Needle-in-a-Haystack |
-|---:|---:|---:|---:|---|
-| **14,664 tok** | 0.668 s | **21,956 tok/s** | 336.0 tok/s | PASS |
-| **29,264 tok** | 1.389 s | **21,074 tok/s** | 316.8 tok/s | — |
-| **58,464 tok** | 3.120 s | **18,736 tok/s** | 291.6 tok/s | — |
-| **116,841 tok** | 7.782 s | **15,015 tok/s** | **282.2 tok/s** | PASS (10% & 50%) |
-| **239,481 tok** | 22.762 s | **10,521 tok/s** | **190.3 tok/s** | PASS (50%) |
+| Prompt Length | Original Baseline (Stock DSpark, BF16 KV) | This Recipe (v2.9.8 + SM120 Overlays) | Speedup |
+|---:|---:|---:|---:|
+| **14,660 tok** | 1.041 s (14,084 tok/s) | **0.677 s (21,669 tok/s)** | **+53.9% (1.54×)** |
+| **29,259 tok** | 2.201 s (13,294 tok/s) | **1.392 s (21,026 tok/s)** | **+58.2% (1.58×)** |
+| **58,459 tok** | 4.921 s (11,880 tok/s) | **3.132 s (18,667 tok/s)** | **+57.1% (1.57×)** |
+| **116,859 tok** | 12.121 s (9,641 tok/s) | **7.773 s (15,034 tok/s)** | **+55.9% (1.56×, -4.35 s)** |
+| **239,499 tok** | 35.985 s (6,656 tok/s) | **22.743 s (10,531 tok/s)** | **+58.2% (1.58×, -13.24 s)** |
 
 - `inkling_kv12s` is **bit-identical** to BF16 (`24,864 B/token` across 8 global visits; post-benchmark watermarks: stage 4/18, overflow 0/2048, fallback 0/64).
+- Needle-in-a-haystack retrieval verified PASS at 14.7K, 117K (10% & 50% depth), and 240K (50% depth).
 - `inkling_phoist` passes its 144-call startup self-test; `inkling_scodes` runs with bitwise warm-up self-checks enabled.
-- GPU returns cleanly to `P8` idle (~17 W, 180 MHz SM / 405 MHz mem) within ~25 s after load; sustained load stays at the 280 W Max-Q cap.
-- **Experimental opt-in (`INKLING_ATTN_MXFP8_QK=1`, off by default):** Enables SM120 MXFP8 for `QK^T` in addition to `PV`, reaching **22,500 tok/s** at 14.7K, **16,270 tok/s** at 117K, and **11,795 tok/s** (20.31 s TTFT) at 240K on 280 W. Kept off by default because quantizing `QK^T` slightly perturbs `lse` (`cos ~0.989` on outlier-heavy tensors vs `cos 0.9996` / exact `lse` for the default `INKLING_ATTN_MXFP8_PV=1`).
+- GPU returns cleanly to `P8` idle (~17–20 W, 172–180 MHz SM / 405 MHz mem) within ~25 s after load; sustained load stays within the 280 W Max-Q cap.
+- **Note on baseline vs non-speculative decode:** The original baseline already runs SGLang's bundled `DSPARK` 8-token speculative drafter (vs ~85–100 tok/s raw autoregressive decode), so decode gains above reflect DFlash2 + SM120 overlays over stock DSpark.
+- **Experimental opt-in (`INKLING_ATTN_MXFP8_QK=1`, off by default):** Enables SM120 MXFP8 for `QK^T` in addition to `PV`, reaching **22,500 tok/s** at 14.7K, **16,270 tok/s** at 117K, and **11,795 tok/s** (20.31 s TTFT, **1.77×** over stock baseline) at 240K on 280 W. Kept off by default because quantizing `QK^T` slightly perturbs `lse` (`cos ~0.989` on outlier-heavy tensors vs `cos 0.9996` / exact `lse` for the default `INKLING_ATTN_MXFP8_PV=1`).
 
 ---
 
