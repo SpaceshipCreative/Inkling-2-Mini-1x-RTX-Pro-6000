@@ -33,7 +33,7 @@ GPU_DEVICE="${GPU_DEVICE:-all}"
 MEM_FRACTION="${MEM_FRACTION:-0.86}"
 MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-1048576}"
 CONTEXT_LENGTH="${CONTEXT_LENGTH:-524288}"
-SWA_RATIO="${SWA_RATIO:-0.025}"
+SWA_RATIO="${SWA_RATIO:-0.05}"  # ~52K SWA tokens at 1M global (~8 GiB); avoids multi-session SWA eviction (raise to 0.08-0.10 on dedicated GPU, or 0.025 if VRAM-tight)
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-4}"
 MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-512}"
 # 7936 = 62 * 128 aligns all four major prefill subsystems (global attention 1488 CTAs = 7.91 waves,
@@ -245,6 +245,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
     --max-prefill-tokens "$MAX_PREFILL_TOKENS" \
     --cuda-graph-bs-prefill $PREFILL_GRAPH_BS \
     --enable-metrics \
+    --enable-cache-report \
     "${EXTRA[@]}" \
     --host 0.0.0.0 \
     --port 30000 \

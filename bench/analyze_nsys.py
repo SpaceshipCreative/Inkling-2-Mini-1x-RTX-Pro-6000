@@ -155,13 +155,14 @@ def _summarize_cutlass_moe(full: str) -> str | None:
         tags.append("fp8")
     if "scodes" in full.lower():
         tags.append("scodes")
-    # Extract first cute::tuple<cute::C<M>, cute::C<N>, cute::C<K>> tile shape
-    m = re.search(
+    # Extract CTA tile shape cute::tuple<cute::C<M>, cute::C<N>, cute::C<K>>, skipping ClusterShape<1,1,1>
+    tile_matches = re.findall(
         r"C<(?:\(int\)\s*)?(\d+)>\s*,\s*(?:cute::)?C<(?:\(int\)\s*)?(\d+)>\s*,\s*(?:cute::)?C<(?:\(int\)\s*)?(\d+)>",
         full,
     )
-    if m:
-        tags.append(f"{m.group(1)}x{m.group(2)}x{m.group(3)}")
+    cta_tile = next(((a, b, c) for (a, b, c) in tile_matches if int(a) >= 16 or int(b) >= 16 or int(c) >= 16), None)
+    if cta_tile:
+        tags.append(f"{cta_tile[0]}x{cta_tile[1]}x{cta_tile[2]}")
     else:
         # Fallback for numeric template params like SM120BlockScaledBuilder<128, 8, ...>
         m2 = re.search(r"SM120BlockScaled\w*<([^>]{1,36})>", full)
