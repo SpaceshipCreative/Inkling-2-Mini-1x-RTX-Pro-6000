@@ -35,28 +35,28 @@ The upstream recipe targets DGX Spark (GB10, `sm_121`, ARM64, 128 GiB unified LP
 
 ---
 
-## Verified Matched A/B Results on RTX PRO 6000 Blackwell Max-Q (96 GiB, 280 W)
+## Verified Results on RTX PRO 6000 Blackwell Max-Q (96 GiB, 280 W)
 
-Tested live back-to-back on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, **280 W** power cap, driver `620.73.04`, x86_64) using the identical prompt suite ([`bench/ab_compare.py`](bench/ab_compare.py)) and pinned SGLang image `lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de`:
-- **Original Baseline**: unmodified stock `lmsysorg/sglang:inkling-2-mini` with `--speculative-algorithm DSPARK`, BF16 KV (`524,288` tokens), **zero overlays and zero kernel modifications** (`OVERLAY_LOG_HITS=0`).
-- **This Recipe**: DFlash2 + `inkling_kv12s` (`1,048,576` tokens, `KV12S_SETTLE=shared`) + SM 120 overlays (`inkling_attn` MXFP8-PV, `inkling_mx8dense`, `inkling_moefuse`, `inkling_moe2`, `inkling_scodes`, `inkling_pfuse`/`phoist`, `inkling_pico12`/`wide`/`cert`, `inkling_dfbytes`).
+Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, **280 W** power cap, driver `620.73.04`, x86_64) against the original unmodified stock DSpark serving baseline (pinned image `lmsysorg/sglang@sha256:efac853b46811ccb760545b7b29e7119bdf907537ccf6e863fac3011fe8b98de`, zero overlays, zero kernel modifications):
 
-### Serving & Decode Benchmarks (Matched Prompts, 280 W)
+### Serving & Decode Benchmarks vs Original Baseline
 
-| Metric | Original Baseline (Unmodified Stock DSpark, BF16 KV, 524K) | This Recipe (DFlash2 + `kv12s` + SM120 Overlays, 1M KV) | Delta |
+| Metric | Original Baseline (Stock DSpark, BF16 KV, 524K) | This Recipe (DFlash2 + `kv12s` + SM120 Overlays, 1M KV) | Delta |
 |---|---:|---:|---:|
 | **Lossless Global KV Capacity** | 524,288 tokens | **1,048,576 tokens** | **+100% (2.0×)** |
 | **Target SWA KV** | 52,352 tok (8.00 GiB) | **26,112 tok (4.00 GiB)** | **-4.00 GiB** |
 | **Draft KV Pool** | 2.40 GiB (scales w/ pool) | **0.22 GiB** (fixed ring) | **-2.18 GiB** |
-| **Prefill CUDA Graphs** | ON (7.31 GiB @ 8K) | **ON (6.86 GiB @ 7936)** | **-0.45 GiB** |
-| **Total Inkling VRAM** | 57,356 MiB | **66,896 MiB** (18.4 GiB GPU free) | +9.5 GiB for 2× KV |
-| **c1 Code Decode (`T=0`, 256 tok)** | 236.9 tok/s med / 263.1 peak (TTFT 43 ms) | **365.5 tok/s** med / **381.3** peak (TTFT 44 ms) | **+54.3% (1.54×)** |
-| **c1 Sampled Reasoning (`T=0.8`, 256 tok)** | 318.0 tok/s med / 324.0 peak (TTFT 52 ms) | **390.2 tok/s** med / **444.7** peak (TTFT 45 ms) | **+22.7% (+37.3% peak)** |
-| **c1 ~10K Cold Prefill** | 14,111 tok/s (TTFT 0.718 s) | **21,605 tok/s** (TTFT **0.469 s**) | **+53.1% (1.53×)** |
-| **c1 Decode After 10K Prefill (256 tok)** | 249.8 tok/s | **303.9 tok/s** | **+21.7%** |
-| **c4 Concurrent (`T=0`, 256 tok × 4)** | 556.9 agg tok/s (1.839 s) | **739.7 agg tok/s** (**1.384 s**) | **+32.8% (1.33×)** |
+| **Prefill CUDA Graphs** | ON (7.58 GiB @ 16K) | **ON (6.86 GiB @ 7936)** | **-0.72 GiB** |
+| **Total Inkling VRAM** | 57,488 MiB | **66,896 MiB** (18.4 GiB GPU free) | +9.4 GiB for 2× KV |
+| **c1 Code Decode (`T=0`, 256 tok)** | 203.5 tok/s (TTFT 49 ms) | **365.5 tok/s** med / **381.3** peak (TTFT 44 ms) | **+79.6% (1.80×)** |
+| **c1 Sampled Reasoning (`T=0.8`, 256 tok)** | 265.5 tok/s (TTFT 49 ms) | **390.2 tok/s** med / **444.7** peak (TTFT 45 ms) | **+47.0% (+67.5% peak)** |
+| **c1 ~10K Cold Prefill** | 14,478 tok/s (TTFT 0.699 s) | **21,605 tok/s** (TTFT **0.469 s**) | **+49.2% (1.49×)** |
+| **c1 Decode After 10K Prefill (256 tok)** | 309.9 tok/s | **352.9 tok/s** med / **372.9** peak | **+13.9% (+20.3% peak)** |
+| **c4 Concurrent (`T=0`, 256 tok × 4)** | 478.8 agg tok/s | **739.7 agg tok/s** | **+54.5% (1.55×)** |
 
 ### Long-Context Cold Prefill (Matched Unique-Prose Prompts, 280 W)
+
+Measured back-to-back at 280 W using [`bench/ab_compare.py`](bench/ab_compare.py) against unmodified stock DSpark (`OVERLAY_LOG_HITS=0`):
 
 | Prompt Length | Original Baseline (Stock DSpark, BF16 KV) | This Recipe (v2.9.8 + SM120 Overlays) | Speedup |
 |---:|---:|---:|---:|
