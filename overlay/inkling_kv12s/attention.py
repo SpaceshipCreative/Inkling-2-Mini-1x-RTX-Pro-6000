@@ -62,8 +62,17 @@ def _cuda_kernel_meta(ext, device, total_rows, inkernel_bias, pdl):
     return SimpleNamespace(n_regs=regs, n_spills=local_bytes, metadata=SimpleNamespace(shared=shared_bytes))
 
 
-def _select_config(batch, heads_k, qlen, span, sms):
+def _select_config(batch, heads_k, qlen, span, sms, *, use_cuda=False):
     if _SPLIT_MULT == 2 and _BLOCK_N_OVERRIDE == 0 and _MAX_SPLITS == 64:
+        if use_cuda and sms >= 128:
+            # SM120 CUDA kernel runs at 3-4 CTAs/SM (564-752 CTAs/wave on 188 SMs) with block_n=32.
+            # Targeting 512 CTAs (<= 3 * sms) fills a single wave across B=1,2,4,8 (sp=64,32,16,8)
+            # while preserving stock_config's next_power_of_2(splits) for combine_gate_sink.
+            bh = max(1, batch * heads_k)
+            target_ctas = min(3 * sms, 512)
+            max_splits = max(1, min(target_ctas // bh, _MAX_SPLITS))
+            splits = max(1, min(triton.cdiv(span, 32), max_splits))
+            return splits, 32
         return stock_config(batch, heads_k, qlen, span, sms)
     max_splits = max(1, min(_SPLIT_MULT * sms // max(1, batch * heads_k), _MAX_SPLITS))
     if _BLOCK_N_OVERRIDE in (32, 64, 128):
@@ -784,9 +793,11 @@ def prepare_partials(layer, q, page_table, seqused_k, rel_bias, scale, *, config
         raise ValueError("inkling_kv12s: unsupported compact attention layout")
     qlen = max(1, max_q) if ragged else tokens // batch
     group = heads_q // heads_k
+    ext = _cuda_ext(q.device)
     if config is None:
         sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-        config = _select_config(batch, heads_k, qlen, page_table.shape[1] * PAGE, sms)
+        use_cuda_cfg = _can_use_cuda(ext, layer, q, page_table, seqused_k, cu_q, rel_bias, None, 32)
+        config = _select_config(batch, heads_k, qlen, page_table.shape[1] * PAGE, sms, use_cuda=use_cuda_cfg)
     splits, block_n = config
     if splits < 1 or block_n not in (32, 64, 128):
         raise ValueError("inkling_kv12s: unsupported compact split or tile width")
@@ -801,7 +812,6 @@ def prepare_partials(layer, q, page_table, seqused_k, rel_bias, scale, *, config
         o.zero_()
         m.fill_(float("-inf"))
         l.zero_()
-    ext = _cuda_ext(q.device)
     if _can_use_cuda(ext, layer, q, page_table, seqused_k, cu_q, rel_bias, None, block_n):
         planes = _planes(layer)
         cu_arg = cu_q if ragged else seqused_k
@@ -817,7 +827,7 @@ def prepare_partials(layer, q, page_table, seqused_k, rel_bias, scale, *, config
 
         if resources is not None:
             mw = 1 if qlen * group <= 16 else 2
-            resources.update(backend="cuda_sm120", query_tile=mw * 16, key_load_tile=32, num_warps=2,
+            resources.update(backend="cuda_sm120", query_tile=mw * 16, key_load_tile=32, num_warps=mw * 2,
                              num_stages=2, key_tile=block_n, splits=splits,
                              query_tiles=triton.cdiv(qlen * group, mw * 16))
         return cuda_launch, (o, m, l)
@@ -873,9 +883,11 @@ def inkernel_bias_partials(layer, q, page_table, seqused_k, r, proj, scale, *, c
         raise ValueError("inkling_kv12s: unsupported in-kernel bias compact attention layout")
     qlen = max(1, max_q) if ragged else tokens // batch
     group = heads_q // heads_k
+    ext = _cuda_ext(q.device)
     if config is None:
         sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-        config = _select_config(batch, heads_k, qlen, page_table.shape[1] * PAGE, sms)
+        use_cuda_cfg = _can_use_cuda(ext, layer, q, page_table, seqused_k, cu_q, r, proj, 32)
+        config = _select_config(batch, heads_k, qlen, page_table.shape[1] * PAGE, sms, use_cuda=use_cuda_cfg)
     splits, block_n = config
     if splits < 1 or block_n not in (32, 64, 128):
         raise ValueError("inkling_kv12s: unsupported compact split or tile width")
@@ -890,7 +902,6 @@ def inkernel_bias_partials(layer, q, page_table, seqused_k, r, proj, scale, *, c
         o.zero_()
         m.fill_(float("-inf"))
         l.zero_()
-    ext = _cuda_ext(q.device)
     if _can_use_cuda(ext, layer, q, page_table, seqused_k, cu_q, r, proj, block_n):
         ext.partials_cuda(
             q, *_planes(layer), page_table, seqused_k, cu_q if ragged else seqused_k,
@@ -900,7 +911,7 @@ def inkernel_bias_partials(layer, q, page_table, seqused_k, r, proj, scale, *, c
         if resources is not None:
             mw = 1 if qlen * group <= 16 else 2
             meta = _cuda_kernel_meta(ext, q.device, qlen * group, True, pdl)
-            resources.update(backend="cuda_sm120", query_tile=mw * 16, key_load_tile=32, num_warps=2,
+            resources.update(backend="cuda_sm120", query_tile=mw * 16, key_load_tile=32, num_warps=mw * 2,
                              num_stages=2, key_tile=block_n, splits=splits,
                              query_tiles=triton.cdiv(qlen * group, mw * 16), wb=wb,
                              registers=meta.n_regs, spills=meta.n_spills, shared_bytes=meta.metadata.shared)
