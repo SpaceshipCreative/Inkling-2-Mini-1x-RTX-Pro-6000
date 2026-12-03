@@ -355,11 +355,15 @@ void fwd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
     } else if (packed) launch_global<true, true>(p, blocks, warps, w8_from_keys, grid8, stream);
     else launch_global<false, true>(p, blocks, warps, w8_from_keys, grid8, stream);
   } else if (window_left >= 0) {
+    // SM120 / 188-SM mode (w8_from_keys == 1): 8-warp single-barrier double-buffered SWA beats 4-warp above T=4096.
+    const bool use_swa_w8 = (warps == 4 && w8_from_keys == 1 && p.total_q > 4096);
+    const dim3 swa_blocks = use_swa_w8 ? dim3(static_cast<unsigned>(grid8)) : blocks;
+    const int64_t swa_warps = use_swa_w8 ? 8 : warps;
     if (gated) {
-      if (packed) launch<true, true, false, true>(p, blocks, warps, stream);
-      else launch<true, false, false, true>(p, blocks, warps, stream);
-    } else if (packed) launch<true, true>(p, blocks, warps, stream);
-    else launch<true, false>(p, blocks, warps, stream);
+      if (packed) launch<true, true, false, true>(p, swa_blocks, swa_warps, stream);
+      else launch<true, false, false, true>(p, swa_blocks, swa_warps, stream);
+    } else if (packed) launch<true, true>(p, swa_blocks, swa_warps, stream);
+    else launch<true, false>(p, swa_blocks, swa_warps, stream);
   } else {
     if (gated) {
       if (packed) launch_global<true, false, true>(p, blocks, warps, w8_from_keys, grid8, stream);
