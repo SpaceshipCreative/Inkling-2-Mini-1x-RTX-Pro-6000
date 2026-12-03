@@ -97,15 +97,12 @@ def _resolve_w2_tile_mode(tokens: int, tile_mode: int | None = None) -> int:
         return 1
     if W2_MODE in ("2", "swap128"):
         return 2
-    # auto: RTX PRO 6000 Blackwell measured winners:
-    #   T <= 2048: swap64 (178us @1K, 253us @2K)
-    #   2049..5120: noswap128 (439us @4K)
-    #   T > 5120: swap128 (783us @7936 vs 889us stock, -4.24ms/chunk)
-    if tokens <= 2048:
+    # auto: RTX PRO 6000 Blackwell measured winners after epilogue hoist:
+    #   T <= 1024: swap64 (169us @1K vs 177us noswap128)
+    #   T > 1024:  noswap128 (201us @2K, 316us @4K, 597us @7936 skewed / 654us uniform)
+    if tokens <= 1024:
         return 1
-    if tokens <= 5120:
-        return 0
-    return 2
+    return 0
 
 
 def w13_swiglu_quant_1152(torch, values, scales, weight, weight_scales, offsets,
