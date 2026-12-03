@@ -27,9 +27,51 @@ struct ScodesArgs {
   int num_groups;
   cudaStream_t stream;
   int device_id;
+  bool skip_args_kernel = false;
+};
+
+struct ScodesGemmDescSpec {
+  void* int_buffer;
+  size_t int_buffer_bytes;
+  void* weight;
+  void* act;
+  void* weight_scales;
+  void* act_scales;
+  void* out;
+  int n;
+  int k;
+};
+
+struct ScodesRouteArgs {
+  void const* x;              // [T, K] BF16
+  void const* weight;         // [E, K] BF16 (E=128, K=2304)
+  float const* bias;          // [E] FP32 or nullptr
+  float const* global_scale;  // [1] FP32
+  float route_scale;
+  float* partials;            // [6, T, 128] FP32 scratch
+  int* ids_scratch;           // [64 * 8] int32 scratch
+  float* weights_scratch;     // [64 * 8] FP32 scratch
+  int* src2dst;               // [T * 8] int32
+  int* dst2src;               // [T * 8] int32
+  float* gammas;              // [T * 8] FP32
+  int* offsets;               // [129] int32
+  int tokens;
+  int experts;                // 128
+  int k;                      // 2304
+  bool emit_scodes;
+  ScodesGemmDescSpec w13;
+  ScodesGemmDescSpec w2;
+  cudaStream_t stream;
 };
 
 template <int TileN, int TileK>
 cudaError_t ScodesGroupGemm(ScodesArgs const& a);
+
+cudaError_t ScodesDecodeRouteAndArgs(ScodesRouteArgs const& a);
+
+cudaError_t ScodesPrecomputePairArgs(int const* m_indptr, int num_groups,
+                                     ScodesGemmDescSpec const& w13,
+                                     ScodesGemmDescSpec const& w2,
+                                     cudaStream_t stream);
 
 }  // namespace inkling_scodes

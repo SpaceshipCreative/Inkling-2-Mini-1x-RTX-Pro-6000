@@ -993,8 +993,8 @@ struct CollectiveMma<
     constexpr size_t kSfaStageWords = ScodesSfaStageBytes / sizeof(uint32_t);
     uint32_t* const scodes_sfa = reinterpret_cast<uint32_t*>(raw_pointer_cast(shared_tensors.smem_SFA.begin()));
     uint8_t const* const scodes_smem = shared_tensors.smem_codes.begin();
-    int const scodes_byte = scodes_tid >> 1;
-    int const scodes_shift = (scodes_tid & 1) * 4;
+    int const scodes_word = scodes_tid >> 3;
+    int const scodes_shift = (scodes_tid & 7) * 4;
     auto scodes_decode = [&](int stage, int k_tile_abs, int dst_buf) {
       uint32_t raw_cur[ScodesChunksPerStage];
       CUTLASS_PRAGMA_UNROLL
@@ -1009,13 +1009,14 @@ struct CollectiveMma<
       for (int c = 0; c < ScodesChunksPerStage; ++c) {
         uint32_t v = 0u;
         if (k_tile_abs * ScodesChunksPerStage + c < params.scodes_chunks) {
-          uint8_t const* planes =
-              scodes_smem + stage * ScodesStageBytes + c * inkling_scodes::kChunkBytes + scodes_byte;
+          // scodes: 32-bit aligned word broadcast across 8 consecutive threads eliminates 4-way SMEM bank conflicts.
+          uint32_t const* planes_u32 = reinterpret_cast<uint32_t const*>(
+              scodes_smem + stage * ScodesStageBytes + c * inkling_scodes::kChunkBytes) + scodes_word;
           v = scodes_base4;
           uint32_t all_ones = 0xFu;
           CUTLASS_PRAGMA_UNROLL
           for (int b = 0; b < 5; ++b) {
-            uint32_t nib = (static_cast<uint32_t>(planes[b * 128]) >> scodes_shift) & 0xFu;
+            uint32_t nib = (planes_u32[b * 32] >> scodes_shift) & 0xFu;
             all_ones &= nib;
             v += ((nib * 0x00204081u) & 0x01010101u) << b;
           }

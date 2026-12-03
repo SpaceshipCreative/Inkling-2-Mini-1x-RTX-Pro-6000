@@ -1,5 +1,6 @@
-"""JIT build and call of the scale-code NVFP4 grouped GEMM (csrc/), through FlashInfer's own JIT (same nvcc flags,
-include paths and TVM-FFI binding as its gemm_sm120 module; output cached under FlashInfer's cache dir)."""
+"""JIT build and call of the scale-code NVFP4 grouped GEMM + SM120 decode MoE glue (csrc/), through FlashInfer's own
+JIT (same nvcc flags, include paths and TVM-FFI binding as its gemm_sm120 module; output cached under FlashInfer's
+cache dir)."""
 
 import hashlib
 import os
@@ -8,10 +9,17 @@ import threading
 CSRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "csrc")
 TILES = ((32, 128), (32, 256), (64, 128), (64, 256), (128, 128))  # 128x256 needs more smem than stock
 WORKSPACE_BYTES = 8 << 20
+DESC_SLOT_BYTES = 64 << 10   # 64 KiB per CUTLASS grouped-GEMM descriptor set (~26 KiB needed for E=128)
+NUM_DESC_PAIR_SLOTS = (WORKSPACE_BYTES // DESC_SLOT_BYTES) // 2  # 64 disjoint (w13, w2) pairs (> 44 layers/step!)
+ROUTER_SPLITK = 6
+ROUTER_MAX_TOKENS = 64
+ROUTER_EXPERTS = 128
 
 _lock = threading.Lock()
 _module = None
 _workspaces = {}
+_pair_cursors = {}
+_sm_counts = {}
 
 
 def sources():
@@ -50,22 +58,50 @@ def module():
 
 
 def _workspace(torch, device):
-    # Same policy as FlashInfer's own grouped GEMM (_get_stream_cache_buf): one argument/tensormap workspace per
-    # (device, stream). Calls on one stream (and graphs replayed on one stream) are ordered; two graphs captured on
+    # Same policy as FlashInfer's own grouped GEMM (_get_stream_cache_buf): one argument/tensormap/partials workspace
+    # per (device, stream). Calls on one stream (and graphs replayed on one stream) are ordered; two graphs captured on
     # the same stream must not be replayed concurrently on different streams (true for SGLang and for stock).
     stream = torch.cuda.current_stream(device).cuda_stream
     key = (device.index, stream)
     ws = _workspaces.get(key)
     if ws is None:
-        ws = (torch.empty(WORKSPACE_BYTES, dtype=torch.uint8, device=device),
-              torch.empty(WORKSPACE_BYTES, dtype=torch.uint8, device=device))
+        int_ws = torch.empty(WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+        float_ws = torch.empty(WORKSPACE_BYTES, dtype=torch.uint8, device=device)
+        partials = torch.empty((ROUTER_SPLITK, ROUTER_MAX_TOKENS, ROUTER_EXPERTS), dtype=torch.float32, device=device)
+        ids_scratch = torch.empty(ROUTER_MAX_TOKENS * 8, dtype=torch.int32, device=device)
+        weights_scratch = torch.empty(ROUTER_MAX_TOKENS * 8, dtype=torch.float32, device=device)
+        dummy_u8 = torch.empty(16, dtype=torch.uint8, device=device)
+        dummy_f32 = torch.empty(1, dtype=torch.float32, device=device)
+        ws = (int_ws, float_ws, partials, ids_scratch, weights_scratch, dummy_u8, dummy_f32)
         _workspaces[key] = ws
-    return ws
+        _pair_cursors[key] = 0
+    return ws, key
+
+
+def sm_count(torch, device):
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cnt = _sm_counts.get(idx)
+    if cnt is None:
+        cnt = torch.cuda.get_device_properties(idx).multi_processor_count
+        _sm_counts[idx] = cnt
+    return cnt
 
 
 def prepare(torch, device):
     """Allocate the current stream's workspace outside graph capture (called at weight-load time)."""
     _workspace(torch, device)
+    sm_count(torch, device)
+
+
+def alloc_pair_slots(torch, device):
+    """Return two disjoint 64 KiB int_ws slices (for w13 & w2) plus float_ws, route scratch, and dummy buffers."""
+    (int_ws, float_ws, partials, ids_scratch, weights_scratch, dummy_u8, dummy_f32), key = _workspace(torch, device)
+    idx = _pair_cursors[key]
+    _pair_cursors[key] = (idx + 1) % NUM_DESC_PAIR_SLOTS
+    base = idx * 2 * DESC_SLOT_BYTES
+    w13_ws = int_ws[base : base + DESC_SLOT_BYTES]
+    w2_ws = int_ws[base + DESC_SLOT_BYTES : base + 2 * DESC_SLOT_BYTES]
+    return w13_ws, w2_ws, float_ws, partials, ids_scratch, weights_scratch, dummy_u8, dummy_f32
 
 
 def grouped_gemm(torch, values, scales, weight, weight_scales, offsets, codes, bases, expert_stride,
@@ -92,8 +128,48 @@ def grouped_gemm(torch, values, scales, weight, weight_scales, offsets, codes, b
     if (weight_scales.device != dev or weight_scales.element_size() != 1 or not weight_scales.is_contiguous()
             or weight_scales.numel() != experts * n * (k // 16) or weight_scales.data_ptr() % 16):
         raise ValueError("inkling_scodes: weight_scales must be the contiguous swizzled [E, n * k/16] scale bytes")
-    int_ws, float_ws = _workspace(torch, dev)
+    (int_ws, float_ws, *_), _ = _workspace(torch, dev)
     module().scodes_group_gemm_nvfp4(
         int_ws, float_ws, values, weight, scales, weight_scales.view(torch.uint8), out, offsets,
         codes, bases, n, k, tile_n, tile_k, expert_stride)
     return out
+
+
+def grouped_gemm_precomputed(torch, int_ws_slot, float_ws, values, scales, weight, weight_scales, offsets, codes,
+                             bases, expert_stride, n, k, tile_n, tile_k, out):
+    """Run ScodesGroupGemm directly from precomputed CUTLASS descriptors in int_ws_slot (zero args kernel launch)."""
+    module().scodes_group_gemm_nvfp4_precomputed(
+        int_ws_slot, float_ws, values, weight, scales, weight_scales.view(torch.uint8), out, offsets,
+        codes, bases, n, k, tile_n, tile_k, expert_stride)
+    return out
+
+
+def decode_route_and_args(torch, x, gate_weight, gate_bias, global_scale, route_scale,
+                          w13_spec=None, w2_spec=None):
+    """Fused SM120 decode router GEMM + exact _route_topk + stable counting sort (+ optional w13/w2 scodes args)."""
+    dev = x.device
+    tokens = x.shape[0]
+    rows = tokens * 8
+    w13_ws, w2_ws, float_ws, partials, ids_scratch, weights_scratch, dummy_u8, dummy_f32 = alloc_pair_slots(torch, dev)
+    src2dst = torch.empty(rows, dtype=torch.int32, device=dev)
+    dst2src = torch.empty(rows, dtype=torch.int32, device=dev)
+    gammas = torch.empty(rows, dtype=torch.float32, device=dev)
+    offsets = torch.empty(ROUTER_EXPERTS + 1, dtype=torch.int32, device=dev)
+    has_bias = 1 if gate_bias is not None else 0
+    bias_arg = gate_bias if gate_bias is not None else dummy_f32
+    emit = 1 if (w13_spec is not None and w2_spec is not None) else 0
+    if emit:
+        w13_w, w13_a, w13_wsf, w13_asf, w13_out, w13_n, w13_k = w13_spec
+        w2_w, w2_a, w2_wsf, w2_asf, w2_out, w2_n, w2_k = w2_spec
+    else:
+        w13_w = w13_a = w13_wsf = w13_asf = w13_out = dummy_u8
+        w2_w = w2_a = w2_wsf = w2_asf = w2_out = dummy_u8
+        w13_n = w13_k = w2_n = w2_k = 0
+    module().scodes_decode_route_and_args(
+        x, gate_weight, bias_arg, has_bias, global_scale, float(route_scale), partials,
+        ids_scratch, weights_scratch,
+        src2dst, dst2src, gammas, offsets, emit,
+        w13_ws, w13_w, w13_a, w13_wsf, w13_asf, w13_out, w13_n, w13_k,
+        w2_ws, w2_w, w2_a, w2_wsf, w2_asf, w2_out, w2_n, w2_k,
+    )
+    return src2dst, dst2src, gammas, offsets, w13_ws, w2_ws, float_ws
