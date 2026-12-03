@@ -137,9 +137,43 @@ def _eligible(self, q, k, v, forward_batch):
     return all(t.dtype == torch.bfloat16 and t.dim() == 2 and t.stride(-1) == 1 and t.is_cuda for t in (k, v))
 
 
-def make_prologue(stock, update_sconv_cache):
+def make_prologue(stock, update_sconv_cache, compute_log_scaling_tau=None):
+    import torch
+
+    from . import cuda_clip
+
     def _prologue(self, q, k, v, r, sources, positions, forward_batch):
+        tokens = q.shape[0]
         if not _eligible(self, q, k, v, forward_batch):
+            if (
+                cuda_clip.USE_QR_CUDA
+                and self.head_dim == HEAD
+                and self.d_rel == 16
+                and tokens >= 128
+                and q.is_cuda
+                and q.dtype == torch.bfloat16
+            ):
+                k = self.k_sconv(k, positions, forward_batch, dynamic_input=None if self.is_local else sources.k)
+                v = self.v_sconv(v, positions, forward_batch, dynamic_input=None if self.is_local else sources.v)
+                tau = (
+                    compute_log_scaling_tau(positions, self.log_scaling_n_floor, self.log_scaling_alpha)
+                    if (not self.is_local and self.log_scaling_n_floor is not None and compute_log_scaling_tau is not None)
+                    else None
+                )
+                q3 = q.reshape(tokens, self.num_tp_heads, self.head_dim)
+                r3 = r.reshape(tokens, self.num_tp_heads, self.d_rel)
+                qr = cuda_clip.fused_qr_l2_clip(q3, r3, self.q_l2_clip, self.rel_l2_clip, output_scale=tau)
+                k = self.k_l2_clip(k.reshape(tokens, self.num_tp_kv_heads, self.head_dim))
+                v = v.reshape(tokens, self.num_tp_kv_heads, self.head_dim)
+                if self.v_norm is not None:
+                    v = self.v_norm(v)
+                if qr is not None:
+                    STATE["qr_fused"] = STATE.get("qr_fused", 0) + 1
+                    return qr[0], k, v, qr[1]
+                q = self.q_l2_clip(q3, output_scale=tau)
+                r = self.rel_l2_clip(r3, output_scale=tau)
+                STATE["stock"] += 1
+                return q, k, v, r
             STATE["stock"] += 1
             return stock(self, q, k, v, r, sources, positions, forward_batch)
         STATE["fused"] += 1
@@ -147,12 +181,18 @@ def make_prologue(stock, update_sconv_cache):
             if mixed_chunk_on():
                 raise PrologueFatal("inkling_prologue: --enable-mixed-chunk is on; refusing")
             _log(f"first fused prologue call ({k.shape[0]} rows)")
-        tokens = q.shape[0]
         kc = self.k_l2_clip
         k = _conv_post(self.k_sconv, k, forward_batch, 1, kc.threshold, kc.eps, update_sconv_cache)
         v = _conv_post(self.v_sconv, v, forward_batch, 2, 0.0, self.v_norm.eps, update_sconv_cache)
-        q = self.q_l2_clip(q.reshape(tokens, self.num_tp_heads, self.head_dim), output_scale=None)
-        r = self.rel_l2_clip(r.reshape(tokens, self.num_tp_heads, self.d_rel), output_scale=None)
+        q3 = q.reshape(tokens, self.num_tp_heads, self.head_dim)
+        r3 = r.reshape(tokens, self.num_tp_heads, self.d_rel)
+        qr = cuda_clip.fused_qr_l2_clip(q3, r3, self.q_l2_clip, self.rel_l2_clip, output_scale=None)
+        if qr is not None:
+            q, r = qr
+            STATE["qr_fused"] = STATE.get("qr_fused", 0) + 1
+        else:
+            q = self.q_l2_clip(q3, output_scale=None)
+            r = self.rel_l2_clip(r3, output_scale=None)
         return (q, k.view(tokens, self.num_tp_kv_heads, self.head_dim),
                 v.view(tokens, self.num_tp_kv_heads, self.head_dim), r)
 
@@ -179,8 +219,9 @@ def _patch(mod):
         if needle not in src:
             raise PrologueFatal(f"inkling_prologue: _prologue changed (missing {needle!r})")
     from sglang.srt.models.inkling_common.kernels.sconv import update_sconv_cache
+    compute_log_scaling_tau = getattr(mod, "compute_log_scaling_tau", None)
 
-    cls._prologue = make_prologue(stock, update_sconv_cache)
+    cls._prologue = make_prologue(stock, update_sconv_cache, compute_log_scaling_tau)
     STATE["applied"].append("Inkling2Attention._prologue")
 
 
