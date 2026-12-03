@@ -102,7 +102,7 @@ _SETTLE_MODES = {"1": "batch", "on": "batch", "true": "batch", "yes": "batch", "
 
 
 def _settle_raw(environ):
-    return environ.get("INKLING_KV12S_DFLASH_SETTLE", "shared").strip().lower()
+    return environ.get("INKLING_KV12S_DFLASH_SETTLE", "batch").strip().lower()
 
 
 _DFLASH_SETTLE_RAW = _settle_raw(os.environ)

@@ -267,7 +267,6 @@ template <int QRows, bool INKERNEL_BIAS, bool PDL>
 __global__ void __launch_bounds__((QRows <= 16) ? 64 : 128, (QRows <= 16) ? 4 : 3) k_kv12s_decode(const Params p) {
   if constexpr (PDL) {
     pdl_wait();
-    pdl_launch_dependents();
   }
 
   constexpr int MW = (QRows <= 16) ? 1 : 2;
@@ -327,6 +326,9 @@ __global__ void __launch_bounds__((QRows <= 16) ? 64 : 128, (QRows <= 16) ? 4 : 
       }
       float* o1 = p.o_partial + st1 * kDim + d_base;
       for (int d = t * 4; d < kD8 * 8; d += 16) *reinterpret_cast<float4*>(o1 + d) = make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    if constexpr (PDL) {
+      pdl_launch_dependents();
     }
     return;
   }
@@ -909,6 +911,11 @@ __global__ void __launch_bounds__((QRows <= 16) ? 64 : 128, (QRows <= 16) ? 4 : 
     }
   }
 
+  // Fire PDL right before epilogue partial stores so combine_gate_sink overlaps only the tail wave,
+  // avoiding SM occupancy starvation during the long KV scan loop.
+  if constexpr (PDL) {
+    pdl_launch_dependents();
+  }
   const int head_total = p.heads_k * p.group;
   const int d_base = wd * (kD8 * 8);
   if (r0 < active_rows) {

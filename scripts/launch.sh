@@ -43,7 +43,7 @@ MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-7936}"
 PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-4 8 12 16 20 24 28 32 48 64 80 96 112 128 144 160 176 192 208 224 240 256 288 320 352 384 416 448 480 512 576 640 704 768 832 896 960 1024 1280 1536 1792 2048 2304 2560 2816 3072 3328 3584 3968 4608 5120 5632 6144 6656 7168 7680 7936}"
 MAX_JOBS="${MAX_JOBS:-8}"
 # Upstream v2.9.5-v2.9.8 + SM120 v2 kernel & calibration knobs (override any env var to A/B test):
-KV12S_SETTLE="${KV12S_SETTLE:-shared}"             # shared (77 fewer launches/step, exact), 1 (batched), or 0
+KV12S_SETTLE="${KV12S_SETTLE:-batch}"              # batch (LaneGroup: 3 launches vs 24, -567us/step, bit-exact), shared, or 0
 KV12S_INKERNEL_BIAS="${KV12S_INKERNEL_BIAS:-1}"    # 1 = in-kernel rel_bias in global kv12s verify at c5+ (zero cost at c1-c4 when VATTN_BIAS_MIN_TOKENS=33)
 VATTN_BIAS_MIN_TOKENS="${VATTN_BIAS_MIN_TOKENS:-33}"  # keep >=33: c1-c4 (<=32 tok) stay on fast fused attention_prologue; c5+ use in-kernel bias
 KV12S_CUDA="${KV12S_CUDA:-1}"                      # 1 = native SM120 CUDA bit-exact split-KV decode kernel (0 = Triton fallback)
