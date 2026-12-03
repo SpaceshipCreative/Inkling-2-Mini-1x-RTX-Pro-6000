@@ -2,7 +2,7 @@
 
 An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) adapted and kernel-tuned for a single **NVIDIA RTX PRO 4500 Blackwell** (`sm_120`, GB203, 82 SMs, 64 MiB L2, 32 GiB GDDR7 ECC, 896 GB/s Workstation @ 200 W / 800 GB/s Server @ 165 W, x86_64) — combining the **DFlash2** block-diffusion drafter, **MXFP8 global + SWA KV cache maximization** (`kv8m` + `SWA_KV_FP8=1` + bit-exact `DROP_DUP_WEIGHTS=1` reclaiming **`+3.29 GiB`** inside 32 GiB, with opt-in `HICACHE_SIZE` DDR5 offload and lossless `KV_CACHE_MODE=bf16` SM120 v4 option), **82-SM wave-aligned prefill (`5248`)**, **64 MiB L2-aware fusion**, and SM 120-native MXFP8/NVFP4 runtime overlays.
 
-> **Verified live on RTX PRO 4500 Blackwell (`sm_120`, 82 SMs, 64 MiB L2, 32 GiB GDDR7, 200 W):** All 11 SM 120 CUDA extensions compiled and verified bit-exact, 82-SM calibration tables swept via `calibrate_sm120.py`, 32 GiB VRAM presets (`balanced` and `long_ctx`) verified live with zero OOMs, and matched Tuned vs Unmodified Stock A/B benchmarks completed (below).
+> **Verified live on RTX PRO 4500 Blackwell (`sm_120`, 82 SMs, 64 MiB L2, 32 GiB GDDR7, 200 W):** All 11 SM 120 CUDA extensions compiled and verified bit-exact, 82-SM calibration tables swept via `calibrate_sm120.py`, and **`KV_CACHE_MODE=mxfp8` (default)** verified live end-to-end inside 32 GiB with **`245,888` packed global KV tokens (`3.31×` vs v4 `balanced`)**, **`12,288` MXFP8 SWA tokens**, **`c4` concurrency (`422.5 tok/s`)**, **zero OOMs through `239.5K` cold prefill & `238K` needle**, and **`13/13` (100%) PASS on `kv_quality_bench.py`** (below).
 >
 > **Upstream attribution:** Adapted from [`knapcio/Inkling-2-Mini-1x-DGX-Spark`](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark) (v2.9.8, commit `426bc928`, MIT License, Copyright (c) 2026 Zbigniew Majewski). Uses the [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) drafter (Apache-2.0) and `pico`'s BF16x weight coding (MIT, Andy Shu).
 
@@ -10,37 +10,49 @@ An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://hugging
 
 ## Verified Live Results on RTX PRO 4500 Blackwell (32 GiB, 200 W)
 
-Tested live on **NVIDIA RTX PRO 4500 Blackwell Workstation Edition** (`sm_120`, 82 SMs, 64 MiB L2, `31.37 GiB` usable VRAM, 200 W power cap, driver `595.112.07`, x86_64) against the unmodified stock baseline on the identical pinned SGLang image (`--cuda-graph-backend-prefill disabled`, `MAX_RUNNING_REQUESTS=2`, `MAX_PREFILL_TOKENS=5248`):
+Tested live on **NVIDIA RTX PRO 4500 Blackwell Workstation Edition** (`sm_120`, 82 SMs, 64 MiB L2, `31.37 GiB` usable VRAM, 200 W power cap, driver `595.112.07`, x86_64) on the identical pinned SGLang image (`--cuda-graph-backend-prefill disabled`, `MAX_PREFILL_TOKENS=5248`):
 
-> **VRAM stability note:** Unmodified Stock **OOMed during 10K prefill at `MEM_FRACTION=0.88`** inside `message_controllers` (`inkling2_loop.py`) and had to be lowered to `MEM_FRACTION=0.80` (`88,704` max KV tokens) to finish the benchmark. Tuned SM120 v4 ran cleanly at `MEM_FRACTION=0.88` with **zero OOMs** up to `58.5K` (`balanced`) and `116.9K` (`long_ctx`) thanks to L2-tiled `inkling_pfuse`, `kv12s` packed KV, and the `0.14 GB` DFlash2 draft KV ring.
+> **VRAM stability note:** Unmodified Stock **OOMed during 10K prefill at `MEM_FRACTION=0.88`** inside `message_controllers` (`inkling2_loop.py`) and had to be lowered to `MEM_FRACTION=0.80` (`88,704` max KV tokens). On `KV_CACHE_MODE=mxfp8` (default, `MEM_FRACTION=0.87`, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`), eliminating `>1 GiB` of PyTorch eager-prefill fragmentation + `DROP_DUP_WEIGHTS=1` (`+3.29 GiB`) lets a single 32 GiB RTX PRO 4500 run **full `239.5K` cold prefill, `238K` verbatim needle recall, and `c4` concurrency with ALL SM120 speed overlays ON and zero OOMs** (`29,790 MiB` ready / `32,030 MiB` peak).
 
-### Serving & Decode Benchmarks vs Unmodified Stock Baseline (200 W)
+### Serving & Decode Benchmarks vs Stock Baseline & SM120 v4 (200 W)
 
-Measured on the identical [`bench/ab_compare.py`](bench/ab_compare.py) prompt suite (`a7e6b2d` tuned `balanced` vs unmodified stock baseline):
+Measured on the identical [`bench/ab_compare.py`](bench/ab_compare.py) prompt suite (`KV_CACHE_MODE=mxfp8` default `MEM=0.87` `c4` vs `KV_CACHE_MODE=bf16` SM120 v4 `MEM=0.88` `c2` vs unmodified Stock `MEM=0.80` `c2`):
 
-| Metric | Stock Baseline (`MEM=0.80`) | SM120 v4 `balanced` (`MEM=0.88`) | Delta vs Stock |
-|---|---:|---:|---:|
-| **VRAM Used (Ready)** | `27,810 MiB` (`4,318 MiB` free) | **`30,364 MiB`** (`1,764 MiB` free) | Zero OOMs @ `0.88` |
-| **Global KV Capacity** | `88,704 tok` (`4.04 GB`) | **`74,240 tok`** (`1.72 GB` packed; **`126,208 tok`** in `long_ctx`) | **`1.42×`** in `long_ctx` |
-| **Draft KV Pool** | `1.70 GB` (`88,704` tok) | **`0.14 GB`** (`7,040` tok ring) | **-1.56 GB (-91.8%)** |
-| **c1 Code (`T=0`, 256 tok)** | `186.7 tok/s` (`213.8` peak, `169.6 ms`) | **`238.8 tok/s`** (**`240.3` peak**, `151.7 ms`) | **+27.9% (1.28×)** |
-| **c1 Reasoning (`T=0.8`, 256 tok)** | `290.4 tok/s` (`314.2` peak, `165.3 ms`) | **`320.6 tok/s`** (**`335.0` peak**, `157.7 ms`) | **+10.4% (1.10×)** |
-| **c1 ~10K Cold Prefill** | `8,831 tok/s` (`1.147 s`) | **`13,054 tok/s`** (`0.776 s`; `14,610` peak) | **+47.8% (1.48×, -371 ms)** |
-| **c1 Decode After 10K** | `199.8 tok/s` | **`223.3 tok/s`** (**`260.2` peak**) | **+11.8% (1.12×)** |
-| **c2 Concurrent (`T=0`, 2×256)** | `223.5 agg tok/s` (`2.291 s`) | **`312.0 agg tok/s`** (**`1.641 s`**) | **+39.6% (1.40×, -650 ms)** |
-| **c4 Queued (`T=0`, 4×256 @ `c2`)** | `230.4 agg tok/s` (`4.444 s`) | **`264.7 agg tok/s`** (**`3.868 s`**) | **+14.9% (1.15×, -576 ms)** |
+| Metric | Stock Baseline (`MEM=0.80`) | `KV_CACHE_MODE=bf16` (v4 `balanced`) | `KV_CACHE_MODE=mxfp8` *(Default, `balanced`)* | Delta vs Stock (`mxfp8`) |
+|---|---:|---:|---:|---:|
+| **VRAM Used (Ready / Peak)** | `27,810 MiB` (`4,318` free) | `30,364 MiB` (`1,764` free) | **`29,790 MiB`** (`2,338` free; `32,030` peak @ 240K) | Zero OOMs through **240K** |
+| **Global KV Capacity** | `88,704 tok` (`4.04 GB`) | `74,240 tok` (`126,208` in `long_ctx`) | **`245,888 tok`** (`3.87 GB` `kv8m`) | **2.77×** (**3.31×** vs v4 `balanced`!) |
+| **Target SWA KV** | `4,435 tok` | `3,712 tok` (`6,272` in `long_ctx`) | **`12,288 tok`** (`0.98 GiB` MXFP8) | **2.77×** (**3.31×** vs v4 `balanced`!) |
+| **Draft KV Pool** | `1.70 GB` (`88,704` tok) | `0.14 GB` (`7,040` tok @ `c2`) | **`0.22 GB`** (`11,648` tok ring @ `c4`) | **-1.48 GB (-87.1%)** |
+| **c1 Code (`T=0`, 256 tok)** | `186.7 tok/s` (`213.8` peak) | **`238.8 tok/s`** (`240.3` peak, `151.7 ms`) | **`226.2 tok/s`** (**`323.6` peak**, `149.8 ms`) | **+21.2% (+51.4% peak)** |
+| **c1 Reasoning (`T=0.8`, 256 tok)** | `290.4 tok/s` (`314.2` peak) | `320.6 tok/s` (`335.0` peak, `157.7 ms`) | **`357.0 tok/s`** (**`363.7` peak**, `162.4 ms`) | **+22.9% (+11.4% vs v4!)** |
+| **c1 ~10K Cold Prefill** | `8,831 tok/s` (`1.147 s`) | `13,054 tok/s` (`0.776 s`; `14,610` peak) | **`15,672 tok/s`** (**`0.643 s`**, `15,759` peak\*) | **+77.5% (1.77×; +20.1% vs v4!)** |
+| **c1 Decode After 10K** | `199.8 tok/s` | `223.3 tok/s` (`260.2` peak) | **`234.5 tok/s`** (`237.8` peak) | **+17.4% (+5.0% vs v4!)** |
+| **c4 Concurrent (`T=0`, 4×256)** | `230.4 agg tok/s` (`4.444 s`, `c2`) | `264.7 agg tok/s` (`3.868 s`, `c2`) | **`422.5 agg tok/s`** (**`2.423 s`**, true `c4`!) | **+83.4% (1.83×; +59.6% vs v4!)** |
 
-### Long-Context Cold Prefill & Decode vs Unmodified Stock Baseline (200 W)
+*\*Warm runs #2/#3 after first-chunk Triton/CUTLASS JIT warmup.*
 
-| Prompt | Stock Prefill (`MEM=0.80`) | SM120 v4 Prefill (`balanced`) | Prefill Speedup vs Stock | SM120 v4 Decode |
+### Long-Context Cold Prefill & Decode vs Stock & SM120 v4 (200 W)
+
+| Prompt | Stock (`MEM=0.80`) | `bf16` (v4 `balanced`) | `mxfp8` *(Default, `balanced`)* | `mxfp8` Speedup vs Stock |
 |---:|---:|---:|---:|---:|
-| **14.7K** | `1.697 s` (`8,640 tok/s`) | **`1.035 s` (`14,167 tok/s`)** | **1.64× (+64.0%, -0.66 s)** | **`258.9 tok/s`** (`+24.6%`) |
-| **29.3K** | `3.530 s` (`8,289 tok/s`) | **`2.061 s` (`14,197 tok/s`)** | **1.71× (+71.3%, -1.47 s)** | **`197.7 tok/s`** (`+17.9%`) |
-| **58.5K** | `7.917 s` (`7,384 tok/s`) | **`4.431 s` (`13,192 tok/s`)** | **1.79× (+78.7%, -3.49 s)** | **`218.1 tok/s`** (**`+44.2%`**) |
-| **58.5K Needle** | `7.962 s` (`7,342 tok/s`) — PASS | **`4.420 s` (`13,227 tok/s`) — PASS** | **1.80× (+80.2%, `ALPHA-6603-9472`)** | **`182.3 tok/s`** |
-| **116.9K Needle** | *Cannot fit (`88.7K` max)* | **`14.899 s` (`7,843 tok/s`) — PASS** (`long_ctx`) | **Fits inside 32 GiB (`ALPHA-9203-9472`)** | **`192.5 tok/s`** |
+| **14.7K** | `1.697 s` (`8,640 tok/s`) | `1.035 s` (`14,167`) / `258.9` dec | **`0.940 s` (`15,598`) / `268.6` dec** | **1.81× (+80.5%, beats v4!)** |
+| **29.3K** | `3.530 s` (`8,289 tok/s`) | `2.061 s` (`14,197`) / `197.7` dec | **`1.966 s` (`14,880`) / `231.3` dec** | **1.80× (+79.5%, beats v4!)** |
+| **58.5K** | `7.917 s` (`7,384 tok/s`) | `4.431 s` (`13,192`) / `218.1` dec | **`4.447 s` (`13,147`) / `208.8` dec** | **1.78× (+78.0%)** |
+| **116.9K** | *Cannot fit (`88.7K` max)* | `14.899 s` (`7,843`, `long_ctx`) / `192.5` dec | **`10.510 s` (`11,119`) / `163.6` dec** | **+41.8% vs v4 `long_ctx` (-4.39 s!)** |
+| **239.5K** | *Cannot fit* | *Cannot fit in `balanced`/`long_ctx`* | **`29.541 s` (`8,107`) / `168.5` dec** | **Full 240K inside 32 GiB!** |
+| **238K Needle** | *Cannot fit* | *Cannot fit* | **`29.260 s` (`8,135`) — PASS (`161.3` dec)** | **`ALPHA-9003-9472` PASS** |
 
-*(Notably, our tuned 200 W / 82-SM RTX PRO 4500 matches or beats the unmodified Stock RTX PRO 6000 Max-Q [188 SMs / 1.8 TB/s] on `c1 Code` [`238.8` vs `236.9 tok/s`], `c1 Reasoning` [`320.6` vs `318.0 tok/s`], `14.7K` [`1.035 s` vs `1.041 s`], `29.3K` [`2.061 s` vs `2.201 s`], and `58.5K` [`4.431 s` vs `4.921 s`].)*
+### Live KV Cache Quality Benchmark on RTX PRO 4500 (`bench/kv_quality_bench.py`)
+
+Measured live on the same 32 GiB RTX PRO 4500 (`KV_CACHE_MODE=mxfp8`, `MEM_FRACTION=0.87`, `INKLING_MOEFUSE=swiglu`) against the Pure BF16 Reference (`1.2195 / 1.3691 / 1.2986`):
+
+- **Tail-Window Perplexity (512-tok tail):** `4K`: **`1.2179`** (`-0.13%` vs Pure BF16) | `16K`: **`1.3656`** (`-0.26%`) | `64K`: **`1.2909`** (`-0.59%`)
+- **Multi-Depth & Multi-Needle NIAH (`16K`–`238K`):** **`8/8` (100%) PASS** — `16K` d10/d50/d90, `64K` d10/d50/d90 (`OMEGA-6490-6049`), **`128K` 3-needle**, and **`238K` d50** (`ALPHA-2380-9472`)
+- **64K Multi-Fact Arithmetic & Code Symbol Retrieval:** **`2/2` (100%) PASS** (`64K_5fact_sum` + `64K_code_symbol`)
+- **32K Multi-Turn Prefix-Cache Reuse:** **`3/3` (100%) PASS** (`cached_tokens = 31,488`, `0.58–0.63 s` TTFT)
+
+*(Notably, our tuned 200 W / 82-SM RTX PRO 4500 with `KV_CACHE_MODE=mxfp8` beats the unmodified Stock RTX PRO 6000 Max-Q [188 SMs / 1.8 TB/s] on `c1 Reasoning` [`357.0` vs `318.0 tok/s`], `10K` prefill [`15,672` vs `14,111 tok/s`], `14.7K` [`0.940 s` vs `1.041 s`], `29.3K` [`1.966 s` vs `2.201 s`], `58.5K` [`4.447 s` vs `4.921 s`], `116.9K` [`10.510 s` vs `12.121 s`], AND `239.5K` [`29.541 s` vs `35.985 s`] — all inside 32 GiB VRAM!)*
 
 ---
 
@@ -62,9 +74,9 @@ Compared to the 96 GiB / 188-SM RTX PRO 6000 (`main`), running Inkling-2-Mini at
 
 | `KV_CACHE_MODE` | `VRAM_MODE` | Active Weight Packs | Global KV Capacity | Best For |
 |---|---|---|---:|---|
-| **`mxfp8`** *(default)* | **`balanced`** *(default)* | **All ON** (`DROP_DUP_WEIGHTS=1`, `-3.29 GiB`) | ~`260K+` tok *(full 256K ctx, `c4`)* | Peak speed + full 256K context inside 32 GiB |
-| **`mxfp8`** | **`long_ctx`** | All except `mx8dense` (`-0.63 GiB`) | ~`295K+` tok | Multi-session 256K+ inside 32 GiB |
-| **`kv8k4v`** *(opt-in)* | **`balanced`** | **All ON** (`DROP_DUP_WEIGHTS=1`) | ~`315K+` tok | Maximum single-GPU VRAM KV capacity |
+| **`mxfp8`** *(default)* | **`balanced`** *(verified live)* | **All ON** (`DROP_DUP_WEIGHTS=1`, `-3.29 GiB`) | **`245,888` tok** (`12,288` SWA, `c4`) | Peak speed + full 240K context inside 32 GiB |
+| **`mxfp8`** | **`long_ctx`** | All except `mx8dense` (`-0.63 GiB`) | ~`275K+` tok | Multi-session 256K+ inside 32 GiB |
+| **`kv8k4v`** *(opt-in)* | **`balanced`** | **All ON** (`DROP_DUP_WEIGHTS=1`) | ~`295K+` tok | Maximum single-GPU VRAM KV capacity |
 | **`bf16` (`v4`)** | **`balanced`** *(verified live)* | All (`DROP_DUP_WEIGHTS=0`) | **`74,240` tok** (`3,712` SWA) | Lossless BF16-exact KV, max speed |
 | **`bf16` (`v4`)** | **`long_ctx`** *(verified live)* | `pico12=lmhead`, `cert`, `scodes`, `draftbytes` | **`126,208` tok** (`6,272` SWA) | Lossless BF16-exact `117K` context |
 | **`bf16` (`v4`)** | **`max_ctx`** | `kv12s`, `attn`, `moefuse`, `pfuse`, `prologue`, `vattn`, `draftbytes` | ~`190K–210K` tok *(est.)* | Lossless BF16-exact max context |
@@ -260,7 +272,7 @@ See the [Quickstart (RTX PRO 4500 Blackwell)](#quickstart-rtx-pro-4500-blackwell
 | `CACHE_DIR` | `~/.cache/inkling2-mini` | Persistent JIT cache for compiled `sm_120` extensions |
 | `MAX_RUNNING_REQUESTS` | `4` (`mxfp8`) / `2` (`bf16`) | `4` concurrent requests (~0.22 GiB draft KV ring + `8` tail snapshots) in `mxfp8`/`kv8k4v`; `2` (~0.14 GiB) in `bf16`/`v4` |
 | `MAX_TOTAL_TOKENS` | `""` | Empty auto-fills from `MEM_FRACTION` to prevent 32 GiB startup OOM |
-| `MEM_FRACTION` | `0.88` | `~27.6 GiB` static on `31.37 GiB` usable ECC VRAM, leaving `~3.8 GiB` for eager prefill & decode graphs |
+| `MEM_FRACTION` | `0.87` (`mxfp8`) / `0.88` (`bf16`) | Verified live on `31.37 GiB` usable ECC VRAM with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (`245,888` global KV, `2,338 MiB` free @ ready, zero OOMs through `239.5K`) |
 | `CONTEXT_LENGTH` | `262144` (`mxfp8`) / `131072` (`bf16`) | Full 256K native context in `mxfp8`/`kv8k4v` (zero extra `PrefixScratch` VRAM vs 131K) |
 | `MAX_PREFILL_TOKENS` | `5248` | `41 × 128` exact wave multiple of RTX PRO 4500's 82 SMs |
 | `PREFILL_CUDA_GRAPHS` | `0` | Disabled on 32 GiB (reclaims `7.64 GiB`; decode/verify graphs remain FULL ON) |

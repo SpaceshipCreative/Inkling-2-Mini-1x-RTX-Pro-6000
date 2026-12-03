@@ -39,15 +39,15 @@ KV_CACHE_MODE="${KV_CACHE_MODE:-mxfp8}"
 case "$KV_CACHE_MODE" in
   mxfp8)
     _DEF_KV_FMT="kv8m"; _DEF_SWA_FP8="1"; _DEF_DROP_DUP="1"; _DEF_MOEFUSE="swiglu"
-    _DEF_OVERFLOW=""; _DEF_FALLBACK=""; _DEF_CONTEXT_LEN="262144"; _DEF_MAX_REQS="4"
+    _DEF_OVERFLOW=""; _DEF_FALLBACK=""; _DEF_CONTEXT_LEN="262144"; _DEF_MAX_REQS="4"; _DEF_MEM_FRAC="0.87"
     ;;
   bf16|v4)
     _DEF_KV_FMT="kv12s"; _DEF_SWA_FP8="0"; _DEF_DROP_DUP="0"; _DEF_MOEFUSE="all"
-    _DEF_OVERFLOW="512"; _DEF_FALLBACK="16"; _DEF_CONTEXT_LEN="131072"; _DEF_MAX_REQS="2"
+    _DEF_OVERFLOW="512"; _DEF_FALLBACK="16"; _DEF_CONTEXT_LEN="131072"; _DEF_MAX_REQS="2"; _DEF_MEM_FRAC="0.88"
     ;;
   kv8k4v)
     _DEF_KV_FMT="kv8k4v"; _DEF_SWA_FP8="1"; _DEF_DROP_DUP="1"; _DEF_MOEFUSE="swiglu"
-    _DEF_OVERFLOW=""; _DEF_FALLBACK=""; _DEF_CONTEXT_LEN="262144"; _DEF_MAX_REQS="4"
+    _DEF_OVERFLOW=""; _DEF_FALLBACK=""; _DEF_CONTEXT_LEN="262144"; _DEF_MAX_REQS="4"; _DEF_MEM_FRAC="0.87"
     ;;
   *)
     echo "Unknown KV_CACHE_MODE: $KV_CACHE_MODE (expected: mxfp8, bf16, or kv8k4v)" >&2; exit 1
@@ -55,17 +55,19 @@ case "$KV_CACHE_MODE" in
 esac
 
 # 32 GiB GDDR7 ECC VRAM profile (RTX PRO 4500 Workstation 200 W / Server 165 W):
-#   - With KV_CACHE_MODE=mxfp8|kv8k4v (DROP_DUP_WEIGHTS=1):
+#   - With KV_CACHE_MODE=mxfp8|kv8k4v (DROP_DUP_WEIGHTS=1, MEM_FRACTION=0.87, expandable_segments:True):
 #       * VRAM_MODE=balanced (default): ALL SM120 speed overlays ON (pico12 + scodes actually SAVE 3.29 GiB
-#         net vs raw weights when DROP_DUP_WEIGHTS=1!), giving ~260K+ (mxfp8) / ~315K+ (kv8k4v) global KV tokens.
+#         net vs raw weights when DROP_DUP_WEIGHTS=1!), verified live at 245,888 global + 12,288 SWA + 11,648 draft
+#         tokens with ZERO OOMs through 239.5K cold prefill & 238K needle inside 32 GiB.
 #       * VRAM_MODE=long_ctx: keeps pico12 + scodes ON (-3.29 GiB) and drops only mx8dense (-0.63 GiB) for ~+30K KV.
 #       * VRAM_MODE=max_ctx: drops mx8dense (-0.63 GiB) and defaults MAX_RUNNING_REQUESTS=2 for peak single-req KV.
-#   - With KV_CACHE_MODE=bf16 (SM120 v4, DROP_DUP_WEIGHTS=0):
-#       * VRAM_MODE=balanced: all overlays ON (~74K packed global KV).
-#       * VRAM_MODE=long_ctx: drops dense pico12 & mx8dense (~126K packed global KV).
+#   - With KV_CACHE_MODE=bf16 (SM120 v4, DROP_DUP_WEIGHTS=0, MEM_FRACTION=0.88):
+#       * VRAM_MODE=balanced: all overlays ON (74,240 packed global KV, verified live).
+#       * VRAM_MODE=long_ctx: drops dense pico12 & mx8dense (126,208 packed global KV, verified live).
 #       * VRAM_MODE=max_ctx: disables pico12/cert/scodes/mx8dense (~190K+ packed global KV).
 VRAM_MODE="${VRAM_MODE:-balanced}"
-MEM_FRACTION="${MEM_FRACTION:-0.88}"      # ~27.6 GiB static on 31.37 GiB usable ECC VRAM, leaving ~3.8 GiB for eager prefill + decode graphs
+MEM_FRACTION="${MEM_FRACTION:-$_DEF_MEM_FRAC}"  # 0.87 in mxfp8/kv8k4v (245,888 global KV, 2.34 GiB free @ ready, zero OOMs @ 239.5K); 0.88 in bf16/v4
+PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"  # eliminates >1 GiB eager prefill fragmentation on 32 GiB
 MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-}"  # empty = auto-sized by SGLang to exact MEM_FRACTION budget (avoids 32 GiB startup OOM)
 CONTEXT_LENGTH="${CONTEXT_LENGTH:-$_DEF_CONTEXT_LEN}"  # 262144 in mxfp8/kv8k4v (0 extra scratch VRAM vs 131072); 131072 in bf16/v4
 SWA_RATIO="${SWA_RATIO:-0.05}"            # proportional SWA pool (~13K+ MXFP8 SWA in mxfp8; ~4K-6K BF16 SWA in bf16)
@@ -276,6 +278,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -v "${OVERLAY_DIR}:/opt/inkling-overlay:ro" \
   -v "${CACHE_DIR}:/root/.cache" \
   -e PYTHONPATH=/opt/inkling-overlay \
+  -e PYTORCH_CUDA_ALLOC_CONF="$PYTORCH_CUDA_ALLOC_CONF" \
   -e HF_HUB_OFFLINE=1 \
   -e TRANSFORMERS_OFFLINE=1 \
   -e MAX_JOBS="$MAX_JOBS" \
