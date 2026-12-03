@@ -36,13 +36,13 @@ GPU_DEVICE="${GPU_DEVICE:-all}"
 KV_CACHE_MODE="${KV_CACHE_MODE:-mxfp8}"
 case "$KV_CACHE_MODE" in
   mxfp8)
-    _DEF_KV_FMT="kv8m"; _DEF_SWA_FP8="1"; _DEF_DROP_DUP="1"; _DEF_MAX_TOK=""
+    _DEF_KV_FMT="kv8m"; _DEF_SWA_FP8="1"; _DEF_DROP_DUP="1"; _DEF_MAX_TOK=""; _DEF_MOEFUSE="swiglu"
     ;;
   bf16|v4)
-    _DEF_KV_FMT="kv12s"; _DEF_SWA_FP8="0"; _DEF_DROP_DUP="0"; _DEF_MAX_TOK="1048576"
+    _DEF_KV_FMT="kv12s"; _DEF_SWA_FP8="0"; _DEF_DROP_DUP="0"; _DEF_MAX_TOK="1048576"; _DEF_MOEFUSE="all"
     ;;
   kv8k4v)
-    _DEF_KV_FMT="kv8k4v"; _DEF_SWA_FP8="1"; _DEF_DROP_DUP="1"; _DEF_MAX_TOK=""
+    _DEF_KV_FMT="kv8k4v"; _DEF_SWA_FP8="1"; _DEF_DROP_DUP="1"; _DEF_MAX_TOK=""; _DEF_MOEFUSE="swiglu"
     ;;
   *)
     echo "Unknown KV_CACHE_MODE: $KV_CACHE_MODE (expected: mxfp8, bf16, or kv8k4v)" >&2; exit 1
@@ -77,6 +77,7 @@ KV12S_SPLIT_MULT="${KV12S_SPLIT_MULT:-2}"          # split-KV SM multiplier (2=m
 KV12S_BLOCK_N="${KV12S_BLOCK_N:-0}"                # 0=stock(32, required for SM120 CUDA kernel); set 64 with KV12S_CUDA=0 for Triton BN=64
 KV12S_BF16_SCRATCH="${KV12S_BF16_SCRATCH:-auto}"   # auto ('none' when MXFP8_QK+DIRECT covers >=128 tok, reclaiming 2.03 GiB), full, k_only, or none
 INKLING_ATTN_MXFP8_MIN_Q="${INKLING_ATTN_MXFP8_MIN_Q:-128}"  # aligns with PREFILL_SCRATCH_MIN_TOKENS=128 so all scratch buckets use direct MXFP8
+INKLING_MOEFUSE="${INKLING_MOEFUSE:-$_DEF_MOEFUSE}"  # swiglu (deterministic FP32 MoE combine, default for mxfp8/kv8k4v) | all (bf16/v4 default)
 INKLING_MOEFUSE_COMBINE_MIN_TOKENS="${INKLING_MOEFUSE_COMBINE_MIN_TOKENS:-769}"  # closes 769..1023 dead zone above INKLING_SCODES_MAX_TOKENS=768
 INKLING_MX8DENSE_MIN_SINGLE="${INKLING_MX8DENSE_MIN_SINGLE:-}"      # optional SM120 override from calibrate_sm120.py --only mx8dense
 INKLING_MX8DENSE_MIN_SPLIT_QR="${INKLING_MX8DENSE_MIN_SPLIT_QR:-}"  # optional hybrid 3-source ([q|rest] MXFP8 + k/v BF16 cuBLAS) cutoff
@@ -222,7 +223,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_PREFILL=qkvr_split,bias_layout,quant_once,partial_bf16 \
   -e INKLING_PREFILL_QKVR_OUT=strided \
   -e INKLING_MX8DENSE="${INKLING_MX8DENSE:-all}" \
-  -e INKLING_MOEFUSE="${INKLING_MOEFUSE:-all}" \
+  -e INKLING_MOEFUSE="$INKLING_MOEFUSE" \
   -e INKLING_MOEFUSE_COMBINE_MIN_TOKENS="$INKLING_MOEFUSE_COMBINE_MIN_TOKENS" \
   -e INKLING_MOEFUSE_W2_MODE="$INKLING_MOEFUSE_W2_MODE" \
   -e INKLING_MOEFUSE_W13="$INKLING_MOEFUSE_W13" \

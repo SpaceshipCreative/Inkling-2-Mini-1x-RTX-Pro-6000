@@ -163,7 +163,7 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 | `INKLING_ATTN_MXFP8_QK` | `1` | K-mean smoothed SM120 MXFP8 `QK^T` + exact `gate_sink` LSE (+13% @ 240K, verbatim 238K needle PASS; `MIN_Q=128`; set `0` for exact BF16 `QK^T`) |
 | `KV12S_BF16_SCRATCH` | `auto` | Elides BF16 prefix scratch (`none` with `MXFP8_QK=1` + `MIN_Q=128`, reclaiming ~2.03 GiB); override with `full`, `k_only`, or `none` |
 | `INKLING_MX8DENSE` | `all` | Native SM120 `b12x` MXFP8 for large-M `qkvr` (unified weight dedup) and `o_proj` prefill projections |
-| `INKLING_MOEFUSE` | `all` | SM120 `fast_swiglu_quant_1152` (`min_rows=1024`) + `swap_ab=1` CUTLASS fused `w2 + combine` (`auto`, `T >= 769`) |
+| `INKLING_MOEFUSE` | `swiglu` (`mxfp8`/`kv8k4v`) / `all` (`bf16`) | `swiglu` uses deterministic FP32 MoE combine (eliminates BF16 `atomicAdd` logprob variance & long-context `<think>` loops); `all` adds fused `red.bf16x2` combine for exact SM120 v4 |
 | `KV12S_CUDA` / `KV12S_BLOCK_N` | `1` / `0` | Native SM120 CUDA split-KV decode kernel (`block_n=32`, 512-CTA wave splits, `2.07×` vs Triton); set `KV12S_CUDA=0 KV12S_BLOCK_N=64` for Triton fallback |
 | `KV12S_INKERNEL_BIAS` | `1` | In-kernel `rel_bias` on global `kv12s` verify at `c5+` (`VATTN_BIAS_MIN_TOKENS=33`; zero cost at `c1..c4`) |
 | `KV12S_SETTLE` | `batch` | Packed-KV verify settle mode: `batch` (`LaneGroup`, default, 3 launches/step, `2.86×`), `shared`, or `0` |
