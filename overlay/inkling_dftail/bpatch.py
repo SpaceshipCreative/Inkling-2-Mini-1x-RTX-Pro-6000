@@ -4,6 +4,8 @@ DFlashWorkerV2.forward_batch_generation (captures after the forward), DFlashWork
 A failure inside a hook never fails a request: the snapshots go inert for the process (draft-only state; the target
 path is untouched either way) and the reason is logged once."""
 
+import os
+
 from . import snapshot as sn
 
 RING_MODULE = "sglang.srt.speculative.dflash_draft_ring"
@@ -13,6 +15,96 @@ UPDATER_MODULE = "sglang.srt.managers.scheduler_components.weight_updater"
 MODULES = (CONFIG_MODULE, RING_MODULE, WORKER_MODULE, UPDATER_MODULE)
 MARK = "_inkling_dftail_b"
 POOL_TYPES = ("MHATokenToKVPool",)  # token-major [rows, heads, dim] per layer; quantized / page-major / HND refused
+SKIP_RING_STATS = {"skipped_chunks": 0, "skipped_tokens": 0}
+
+
+def _skip_overwritten_enabled():
+    return os.environ.get("INKLING_DFLASH_SKIP_OVERWRITTEN_RING", "1").strip().lower() not in (
+        "0", "off", "false", "no"
+    )
+
+
+def _chunk_draft_ring_overwritten(worker, batch):
+    """Return True iff every request in this extend batch has >= ring.span prompt tokens
+    remaining after this chunk, so every slot written to draft_kv_ring by this chunk is
+    guaranteed to be overwritten byte-for-byte by later chunks before the drafter runs."""
+    if not _skip_overwritten_enabled():
+        return False
+    if not getattr(worker, "_hosts_draft", False):
+        return False
+    ring = getattr(worker, "draft_kv_ring", None)
+    if ring is None:
+        return False
+    fm = getattr(batch, "forward_mode", None)
+    if fm is None or fm.is_idle():
+        return False
+    if not (fm.is_extend() or getattr(batch, "is_extend_in_batch", False)):
+        return False
+    reqs = getattr(batch, "reqs", None)
+    prefix_lens = getattr(batch, "prefix_lens", None)
+    extend_lens = getattr(batch, "extend_lens", None)
+    if not reqs or prefix_lens is None or extend_lens is None:
+        return False
+    if len(reqs) != len(prefix_lens) or len(reqs) != len(extend_lens):
+        return False
+    span = int(getattr(ring, "span", 0) or 0)
+    if span <= 0:
+        return False
+    for req, pref, ext in zip(reqs, prefix_lens, extend_lens):
+        if getattr(req, "return_hidden_states", False):
+            return False
+        fill = getattr(req, "full_untruncated_fill_ids", None)
+        if fill is None:
+            fill = getattr(req, "origin_input_ids", None)
+        if fill is None:
+            return False
+        if len(fill) - (int(pref) + int(ext)) < span:
+            return False
+    return True
+
+
+def _forward_skip_ring(worker, batch, on_publish=None, grammar_barrier=None, pp_proxy_tensors=None):
+    """Run an intermediate prefill chunk without CaptureHiddenMode.FULL or draft KV append."""
+    from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+    from sglang.srt.speculative.dflash_worker_v2 import DFlashDraftInputV2
+    from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+
+    worker._validate_phase1_sampling_support(batch)
+    worker._join_aux()
+    worker._note_non_decode_step()
+    worker._wait_for_fused_hicache_load(batch)
+    batch_output = worker.target_worker.forward_batch_generation(
+        batch,
+        pp_proxy_tensors=pp_proxy_tensors,
+        capture_hidden_mode=CaptureHiddenMode.NULL,
+        return_iteration_ids=True,
+    )
+    batch_output.iteration_ids = None
+    next_token_ids = batch_output.next_token_ids
+    worker._tp_sync.sync(SpecTpSyncSite.DFLASH_TARGET, next_token_ids)
+    new_seq_lens = batch.seq_lens
+    batch_output.new_seq_lens = new_seq_lens
+    if on_publish is not None:
+        on_publish(batch_output.new_seq_lens)
+    if batch.forward_mode.is_idle():
+        batch_output.next_draft_input = DFlashDraftInputV2.create_idle_input(device=worker.device)
+        return batch_output
+    # Still record floors on chunk 0 so ring.min_pos and snapshot floor tracking stay identical.
+    worker.draft_kv_ring.record_floors(
+        batch.reqs,
+        batch.prefix_lens,
+        worker.model_runner.req_to_token_pool.req_generation,
+    )
+    batch_output.next_draft_input = worker._make_next_draft_input_prefill(
+        bonus_tokens=next_token_ids,
+        seq_lens=new_seq_lens,
+    )
+    SKIP_RING_STATS["skipped_chunks"] += 1
+    SKIP_RING_STATS["skipped_tokens"] += int(sum(batch.extend_lens))
+    if SKIP_RING_STATS["skipped_chunks"] == 1:
+        sn._log(f"skip-overwritten-ring active: skipping draft KV capture+append on intermediate prefill chunks "
+                f"(ring.span={int(worker.draft_kv_ring.span)})")
+    return batch_output
 
 
 def _disable(ring, why):
@@ -98,7 +190,10 @@ def make_forward(orig):
         store = getattr(ring, "_inkling_snap", None)
         if store is not None:
             store.pending = []
-        out = orig(self, batch, *args, **kwargs)
+        if _chunk_draft_ring_overwritten(self, batch):
+            out = _forward_skip_ring(self, batch, *args, **kwargs)
+        else:
+            out = orig(self, batch, *args, **kwargs)
         store = getattr(ring, "_inkling_snap", None)
         if store is not None and store.pending:
             if _capturing(store):
