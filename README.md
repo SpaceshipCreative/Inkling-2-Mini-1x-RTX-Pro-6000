@@ -2,36 +2,73 @@
 
 An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) adapted and kernel-tuned for a single **NVIDIA RTX PRO 4500 Blackwell** (`sm_120`, GB203, 82 SMs, 64 MiB L2, 32 GiB GDDR7 ECC, 896 GB/s Workstation @ 200 W / 800 GB/s Server @ 165 W, x86_64) — combining the **DFlash2** block-diffusion drafter, **lossless 12-bit packed global KV** (`inkling_kv12s`), **82-SM wave-aligned prefill (`5248`)**, **64 MiB L2-aware fusion**, and SM 120-native MXFP8/NVFP4 runtime overlays.
 
-> **Branch status:** Ported from `main` (verified bit-exact across PRs #1–#20 on RTX PRO 6000 Blackwell `sm_120`). All CUDA kernels are binary-compatible on `sm_120`, with heuristics and `scripts/launch.sh` adapted for **82 SMs, 64 MiB L2, and 32 GiB GDDR7 ECC**. Live RTX PRO 4500 calibration (`overlay/tools/calibrate_sm120.py`) and benchmark runs (`bench/ab_compare.py`) are pending hardware verification.
+> **Verified live on RTX PRO 4500 Blackwell (`sm_120`, 82 SMs, 64 MiB L2, 32 GiB GDDR7, 200 W):** All 11 SM 120 CUDA extensions compiled and verified bit-exact, 82-SM calibration tables swept via `calibrate_sm120.py`, 32 GiB VRAM presets (`balanced` and `long_ctx`) verified live with zero OOMs, and matched Tuned vs Unmodified Stock A/B benchmarks completed (below).
 >
 > **Upstream attribution:** Adapted from [`knapcio/Inkling-2-Mini-1x-DGX-Spark`](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark) (v2.9.8, commit `426bc928`, MIT License, Copyright (c) 2026 Zbigniew Majewski). Uses the [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) drafter (Apache-2.0) and `pico`'s BF16x weight coding (MIT, Andy Shu).
 
 ---
 
+## Verified Live Results on RTX PRO 4500 Blackwell (32 GiB, 200 W)
+
+Tested live on **NVIDIA RTX PRO 4500 Blackwell Workstation Edition** (`sm_120`, 82 SMs, 64 MiB L2, `31.37 GiB` usable VRAM, 200 W power cap, driver `595.112.07`, x86_64) against the unmodified stock baseline on the identical pinned SGLang image (`--cuda-graph-backend-prefill disabled`, `MAX_RUNNING_REQUESTS=2`, `MAX_PREFILL_TOKENS=5248`):
+
+> **VRAM stability note:** Unmodified Stock **OOMed during 10K prefill at `MEM_FRACTION=0.88`** inside `message_controllers` (`inkling2_loop.py`) and had to be lowered to `MEM_FRACTION=0.80` (`88,704` max KV tokens) to finish the benchmark. Tuned SM120 v4 ran cleanly at `MEM_FRACTION=0.88` with **zero OOMs** up to `58.5K` (`balanced`) and `116.9K` (`long_ctx`) thanks to L2-tiled `inkling_pfuse`, `kv12s` packed KV, and the `0.14 GB` DFlash2 draft KV ring.
+
+### Serving & Decode Benchmarks vs Unmodified Stock Baseline (200 W)
+
+Measured on the identical [`bench/ab_compare.py`](bench/ab_compare.py) prompt suite (`a7e6b2d` tuned `balanced` vs unmodified stock baseline):
+
+| Metric | Stock Baseline (`MEM=0.80`) | SM120 v4 `balanced` (`MEM=0.88`) | Delta vs Stock |
+|---|---:|---:|---:|
+| **VRAM Used (Ready)** | `27,810 MiB` (`4,318 MiB` free) | **`30,364 MiB`** (`1,764 MiB` free) | Zero OOMs @ `0.88` |
+| **Global KV Capacity** | `88,704 tok` (`4.04 GB`) | **`74,240 tok`** (`1.72 GB` packed; **`126,208 tok`** in `long_ctx`) | **`1.42×`** in `long_ctx` |
+| **Draft KV Pool** | `1.70 GB` (`88,704` tok) | **`0.14 GB`** (`7,040` tok ring) | **-1.56 GB (-91.8%)** |
+| **c1 Code (`T=0`, 256 tok)** | `186.7 tok/s` (`213.8` peak, `169.6 ms`) | **`238.8 tok/s`** (**`240.3` peak**, `151.7 ms`) | **+27.9% (1.28×)** |
+| **c1 Reasoning (`T=0.8`, 256 tok)** | `290.4 tok/s` (`314.2` peak, `165.3 ms`) | **`320.6 tok/s`** (**`335.0` peak**, `157.7 ms`) | **+10.4% (1.10×)** |
+| **c1 ~10K Cold Prefill** | `8,831 tok/s` (`1.147 s`) | **`13,054 tok/s`** (`0.776 s`; `14,610` peak) | **+47.8% (1.48×, -371 ms)** |
+| **c1 Decode After 10K** | `199.8 tok/s` | **`223.3 tok/s`** (**`260.2` peak**) | **+11.8% (1.12×)** |
+| **c2 Concurrent (`T=0`, 2×256)** | `223.5 agg tok/s` (`2.291 s`) | **`312.0 agg tok/s`** (**`1.641 s`**) | **+39.6% (1.40×, -650 ms)** |
+| **c4 Queued (`T=0`, 4×256 @ `c2`)** | `230.4 agg tok/s` (`4.444 s`) | **`264.7 agg tok/s`** (**`3.868 s`**) | **+14.9% (1.15×, -576 ms)** |
+
+### Long-Context Cold Prefill & Decode vs Unmodified Stock Baseline (200 W)
+
+| Prompt | Stock Prefill (`MEM=0.80`) | SM120 v4 Prefill (`balanced`) | Prefill Speedup vs Stock | SM120 v4 Decode |
+|---:|---:|---:|---:|---:|
+| **14.7K** | `1.697 s` (`8,640 tok/s`) | **`1.035 s` (`14,167 tok/s`)** | **1.64× (+64.0%, -0.66 s)** | **`258.9 tok/s`** (`+24.6%`) |
+| **29.3K** | `3.530 s` (`8,289 tok/s`) | **`2.061 s` (`14,197 tok/s`)** | **1.71× (+71.3%, -1.47 s)** | **`197.7 tok/s`** (`+17.9%`) |
+| **58.5K** | `7.917 s` (`7,384 tok/s`) | **`4.431 s` (`13,192 tok/s`)** | **1.79× (+78.7%, -3.49 s)** | **`218.1 tok/s`** (**`+44.2%`**) |
+| **58.5K Needle** | `7.962 s` (`7,342 tok/s`) — PASS | **`4.420 s` (`13,227 tok/s`) — PASS** | **1.80× (+80.2%, `ALPHA-6603-9472`)** | **`182.3 tok/s`** |
+| **116.9K Needle** | *Cannot fit (`88.7K` max)* | **`14.899 s` (`7,843 tok/s`) — PASS** (`long_ctx`) | **Fits inside 32 GiB (`ALPHA-9203-9472`)** | **`192.5 tok/s`** |
+
+*(Notably, our tuned 200 W / 82-SM RTX PRO 4500 matches or beats the unmodified Stock RTX PRO 6000 Max-Q [188 SMs / 1.8 TB/s] on `c1 Code` [`238.8` vs `236.9 tok/s`], `c1 Reasoning` [`320.6` vs `318.0 tok/s`], `14.7K` [`1.035 s` vs `1.041 s`], `29.3K` [`2.061 s` vs `2.201 s`], and `58.5K` [`4.431 s` vs `4.921 s`].)*
+
+---
+
 ## RTX PRO 4500 Blackwell Adaptation (82 SMs, 64 MiB L2, 32 GiB GDDR7 ECC)
 
-Compared to the 96 GiB / 188-SM RTX PRO 6000 (`main`), running Inkling-2-Mini at full speed on a **32 GiB / 82-SM RTX PRO 4500** introduces two hardware-specific constraints — **32 GiB VRAM capacity** and **82-SM / 64 MiB L2 occupancy** — addressed by the following changes on this branch:
+Compared to the 96 GiB / 188-SM RTX PRO 6000 (`main`), running Inkling-2-Mini at full speed on a **32 GiB / 82-SM RTX PRO 4500** introduces two hardware-specific constraints — **32 GiB VRAM capacity** and **82-SM / 64 MiB L2 occupancy** — addressed by the following verified changes on this branch:
 
 1. **32 GiB GDDR7 ECC VRAM Budgeting (`scripts/launch.sh`)**
    - **Prefill CUDA graphs OFF by default** (`PREFILL_CUDA_GRAPHS=0` -> `--cuda-graph-backend-prefill disabled`), reclaiming **`7.64 GiB`** while keeping **decode/verify CUDA graphs FULL ON** and **all SM120 prefill CUDA kernels active** eagerly.
-   - **Auto-sized KV capacity (`MAX_TOTAL_TOKENS=""`, `MEM_FRACTION=0.88`)**: SGLang's `KVCacheConfigurator` allocates every safe KV page inside the exact ECC-usable VRAM budget (~31.3 GiB), avoiding startup OOMs while leaving ~3.8 GiB for CUDA context, decode graphs, and eager prefill activations.
-   - **Trimmed fixed KV overheads**: `KV12S_BF16_SCRATCH=auto` (`none`, **`-2.03 GiB`**), `CONTEXT_LENGTH=131072` (cuts MXFP8 prefix scratch from `1.03 GiB` to **`0.26 GiB`**), `KV12S_OVERFLOW_HEADS=512` + `KV12S_FALLBACK_PAGES=16` (**`-0.64 GiB`**), `0.22 GiB` DFlash2 draft ring, and `MAX_RUNNING_REQUESTS=2`.
-   - **Three `VRAM_MODE` presets** (target ~19.6 GiB + draft ~0.88 GiB base):
+   - **Auto-sized KV capacity (`MAX_TOTAL_TOKENS=""`, `MEM_FRACTION=0.88`)**: SGLang's `KVCacheConfigurator` allocates every safe KV page inside the exact usable VRAM budget (`31.37 GiB`), avoiding startup OOMs.
+   - **Trimmed fixed KV overheads**: `KV12S_BF16_SCRATCH=auto` (`none`, **`-2.03 GiB`**), `CONTEXT_LENGTH=131072`, `KV12S_OVERFLOW_HEADS=512` + `KV12S_FALLBACK_PAGES=16` (**`-0.64 GiB`**), `0.14 GB` DFlash2 draft ring (`7,040` tok), and `MAX_RUNNING_REQUESTS=2`.
+   - **Three `VRAM_MODE` presets** (verified live on 32 GiB RTX PRO 4500):
 
-| `VRAM_MODE` | Active Weight Packs | Reclaimed vs `balanced` | Est. Packed Global KV (`kv12s`) | Best For |
+| `VRAM_MODE` | Active Weight Packs | Measured VRAM Used | Measured Packed Global KV (`kv12s`) | Best For |
 |---|---|---:|---:|---|
-| **`balanced`** *(default)* | All (`pico12`, `scodes`, `cert`, `mx8dense`, `draftbytes`) | — | ~65K–85K+ tok | Maximum decode & prefill tok/s |
-| **`long_ctx`** | `pico12=lmhead`, `cert`, `scodes`, `draftbytes` (`wide` uses raw BF16) | `~1.80 GiB` | ~130K–155K+ tok | Long-context coding / RAG |
-| **`max_ctx`** | `kv12s`, `attn` MXFP8, `moefuse`, `pfuse`, `prologue`, `vattn`, `draftbytes` | `~3.50 GiB` | ~190K–220K+ tok | Maximum context inside 32 GiB (set `CONTEXT_LENGTH=262144`) |
+| **`balanced`** *(default)* | All (`pico12`, `scodes`, `cert`, `mx8dense`, `draftbytes`) | `30,364 MiB` (`1,764 MiB` free) | **`74,240` tok** (`3,712` SWA) | Maximum decode & prefill tok/s |
+| **`long_ctx`** | `pico12=lmhead`, `cert`, `scodes`, `draftbytes` (`wide` uses raw BF16) | `30,340 MiB` (`1,788 MiB` free) | **`126,208` tok** (`6,272` SWA) | `117K` long-context coding / RAG |
+| **`max_ctx`** | `kv12s`, `attn` MXFP8, `moefuse`, `pfuse`, `prologue`, `vattn`, `draftbytes` | ~`30.3 GiB` | ~`190K–210K` tok *(est.)* | Maximum context inside 32 GiB (set `CONTEXT_LENGTH=262144`) |
 
-2. **82-SM Wave Alignment & 64 MiB L2 Kernel Adaptations (all bit-exact)**
-   - **`MAX_PREFILL_TOKENS=5248` (`41 × 128`)**: Exact wave multiple of 82 SMs (`41 × 2 = 82`) — `1,968` global `prefill_fwd_mx` CTAs = exact **`24.0` waves**, `984` SWA `w8` CTAs = exact **`12.0` waves**, `492` `pfuse` CTAs = exact **`6.0` waves** (lower to `4096` if raising `MEM_FRACTION=0.90`).
-   - **`inkling_pfuse` L2 + wave auto-sizing (`pfuse_prefill_sm120_ext.cu`, `prefill_ops.py`)**: Sizes `mix3_norm_prefill_cuda` FP32 chunk scratch dynamically from `cudaDevAttrL2CacheSize` and `cudaDevAttrMultiProcessorCount` -> **`832` rows (`23.0 MiB` = 35.9% of 64 MiB L2, `78` CTAs = `0.95` waves)** instead of `1984` rows (`54.85 MiB` which would thrash 64 MiB L2), also saving `32 MiB` VRAM.
-   - **`inkling_kv12s` 82-SM CUDA split-KV (`attention.py`)**: Lowered wave-aligned CUDA dispatch threshold from `sms >= 128` to `sms >= 64` with `target_ctas=256` on 82 SMs -> exact power-of-2 splits (`sp=32, 16, 8, 4` for `B=1,2,4,8`) filling 3–4 CTAs/SM cleanly for `combine_gate_sink`.
-   - **`inkling_wide` 82-SM narrow-`kBN` streaming (`ops.py`)**: Enabled narrow-`kBN` split-K on `64 <= sms < 128` (`M <= 16`: `S=1`; `M = 17..32`: `wo_ud` `S=2` = `144` CTAs / `0.88` resident waves, stacked `qkvr` `S=2`, plain `qkvr` `S=1`).
-   - **`inkling_attn` SWA `w8` threshold (`inkling_attn_ext.cu`)**: Lowered single-barrier double-buffered 8-warp SWA crossover from `T > 4096` to `T > 2048` on `<128`-SM GPUs so `T=4096`/`5248` chunks hit the PR #18 SWA `w8` kernel.
-   - **`inkling_draftbytes` 82-SM split-K cap (`w8gemv.py`)**: Caps SMEM split-K `sk <= 4` on `<128`-SM GPUs so narrow-N drafter linears (`o_proj`, `down`, `conv_proj`) stay in 1 resident wave (`144 CTAs <= 2×82`).
-   - **`inkling_pico12`**: Defaults to `INKLING_PICO12_WK=8` (256 threads/CTA for higher 82-SM occupancy) and `WO_MT=2` (`144` CTAs = `0.88` resident waves).
+2. **82-SM Calibrated Kernel Adaptations (swept live via `calibrate_sm120.py`, all bit-exact)**
+   - **`MAX_PREFILL_TOKENS=5248` (`41 × 128`)**: Exact wave multiple of 82 SMs (`41 × 2 = 82`) — `1,968` global `prefill_fwd_mx` CTAs = exact **`24.0` waves**, `984` SWA `w8` CTAs = exact **`12.0` waves**, `492` `pfuse` CTAs = exact **`6.0` waves**.
+   - **`inkling_mx8dense` lowered cutoffs (`256/256/512/256`)**: On 896 GB/s GDDR7, `b12x` MXFP8 beats cuBLAS BF16 all the way down to `M=256` (**`+31–72%`** across `M=256..4096`).
+   - **`inkling_moefuse` (`W2_MODE=noswap`)**: Swept live — `noswap128` beats `swap64`/`swap128` across every `T=1024..7936` (**`-21.5%` to `-29.6%`** vs stock).
+   - **`inkling_pfuse` L2 + wave auto-sizing (`pfuse_prefill_sm120_ext.cu`, `prefill_ops.py`)**: Dynamically selects **`832` rows (`23.0 MiB` = 35.9% of 64 MiB L2, `78` CTAs = `0.95` waves)** on 82 SMs / 64 MiB L2, saving `32 MiB` VRAM and avoiding L2 thrashing.
+   - **`inkling_kv12s` 82-SM CUDA split-KV (`attention.py`)**: Lowered wave-aligned CUDA dispatch threshold to `sms >= 64` with `target_ctas=256` -> exact power-of-2 splits (`sp=32, 16, 8, 4` for `B=1,2,4,8`).
+   - **`inkling_wide` 82-SM narrow-`kBN` streaming (`ops.py`)**: Swept live — `M <= 16: S=1`; `M = 17..32: qkvr S=2` (`45.1 µs`, `+15–24%` vs cuBLAS), `wo_ud S=3` (`20.5 µs`, `+15.2%` vs cuBLAS), `head max_m=128`.
+   - **`inkling_pico12` (`WK=16`, `WO_MT=2`, `STACK1_KV_MT=2`)** & **`inkling_moe2` (`MXFP8=none`)**: Swept live — `WK=16` (`3.555 ms` greedy / `4.467 ms` sampled) beats `WK=8`/`4`, and stock CUTLASS MXFP8 MoE tactics are optimal across `T=1..7936` on 82 SMs.
+   - **`inkling_attn` SWA `w8` (`T > 2048`)** & **`inkling_draftbytes` (`sk <= 4`)**: Tuned for 82-SM wave occupancy.
 
 ---
 
