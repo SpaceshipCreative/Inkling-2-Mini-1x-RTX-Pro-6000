@@ -167,9 +167,9 @@ class Settings(unittest.TestCase):
         self.assertEqual(ops.choose_split(2304, 3072, 32, "wo"), 6)
         ops.SET.sms = 82
         self.assertEqual(ops.choose_split(8600, 2304, 8, "qkvr", stacked=True), 1)
-        self.assertEqual(ops.choose_split(8600, 2304, 32, "qkvr", stacked=False), 1)
+        self.assertEqual(ops.choose_split(8600, 2304, 32, "qkvr", stacked=False), 2)
         self.assertEqual(ops.choose_split(8600, 2304, 32, "qkvr", stacked=True), 2)
-        self.assertEqual(ops.choose_split(2304, 3072, 32, "wo"), 2)
+        self.assertEqual(ops.choose_split(2304, 3072, 32, "wo"), 3)
 
     def test_source_checks(self):
         import shutil

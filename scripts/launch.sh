@@ -64,25 +64,25 @@ KV12S_FALLBACK_PAGES="${KV12S_FALLBACK_PAGES:-16}"   # trimmed from 64 for 32 Gi
 KV12S_BF16_SCRATCH="${KV12S_BF16_SCRATCH:-auto}"   # auto ('none' when MXFP8_QK+DIRECT covers >=128 tok, reclaiming ~2.03 GiB)
 INKLING_ATTN_MXFP8_MIN_Q="${INKLING_ATTN_MXFP8_MIN_Q:-128}"  # aligns with PREFILL_SCRATCH_MIN_TOKENS=128
 INKLING_MOEFUSE_COMBINE_MIN_TOKENS="${INKLING_MOEFUSE_COMBINE_MIN_TOKENS:-769}"  # closes 769..1023 dead zone above SCODES_MAX_TOKENS=768
-INKLING_MX8DENSE_MIN_SINGLE="${INKLING_MX8DENSE_MIN_SINGLE:-}"      # optional 82-SM override from calibrate_sm120.py --only mx8dense
-INKLING_MX8DENSE_MIN_SPLIT_QR="${INKLING_MX8DENSE_MIN_SPLIT_QR:-}"  # optional hybrid 3-source cutoff
-INKLING_MX8DENSE_MIN_SPLIT="${INKLING_MX8DENSE_MIN_SPLIT:-}"        # optional full 3-source MXFP8 cutoff
-INKLING_MX8DENSE_MIN_OPROJ="${INKLING_MX8DENSE_MIN_OPROJ:-}"        # optional wo_ud MXFP8 cutoff
+INKLING_MX8DENSE_MIN_SINGLE="${INKLING_MX8DENSE_MIN_SINGLE:-256}"      # 82-SM swept: MXFP8 beats BF16 cuBLAS from M=256 (+52-72%)
+INKLING_MX8DENSE_MIN_SPLIT_QR="${INKLING_MX8DENSE_MIN_SPLIT_QR:-256}"  # 82-SM swept: hybrid 3-source beats BF16 from M=256 (+46%)
+INKLING_MX8DENSE_MIN_SPLIT="${INKLING_MX8DENSE_MIN_SPLIT:-512}"        # 82-SM swept: full 3-source MXFP8 beats hybrid from M=512 (+31-56%)
+INKLING_MX8DENSE_MIN_OPROJ="${INKLING_MX8DENSE_MIN_OPROJ:-256}"        # 82-SM swept: MXFP8 o_proj beats BF16 from M=256 (+52-60%)
 DFLASH_CTX8="${DFLASH_CTX8:-0}"                    # opt-in draft MXFP8 fc+kv_proj via SM120 w8gemv (PR #20, +42 MB, 1.5-1.8x faster on 896 GB/s; default 0 keeps BF16)
 DFLASH_AUX_GRAPH="${DFLASH_AUX_GRAPH:-0}"          # ruled out on SM120; keep 0
 DFLASH_FUSED_ACCEPT="${DFLASH_FUSED_ACCEPT:-0}"    # ruled out on SM120 for bs<=16; keep 0
 DFLASH_FUSED_MIN_BS="${DFLASH_FUSED_MIN_BS:-16}"
 INKLING_PADX="${INKLING_PADX:-0}"                  # opt-in ONLY for c9+ padded graphs
-INKLING_MOE2_MXFP8="${INKLING_MOE2_MXFP8:-12289-24576@2304x1152:tile_m=128,tile_n=128}"
-INKLING_MOEFUSE_W2_MODE="${INKLING_MOEFUSE_W2_MODE:-auto}"
+INKLING_MOE2_MXFP8="${INKLING_MOE2_MXFP8:-none}"   # 82-SM swept: stock CUTLASS tactics optimal across all T=1..7936
+INKLING_MOEFUSE_W2_MODE="${INKLING_MOEFUSE_W2_MODE:-noswap}"  # 82-SM swept: noswap128 beats swap64/swap128 at all T=1024..7936 (-21.5%..-29.6% vs stock)
 INKLING_MOEFUSE_W13="${INKLING_MOEFUSE_W13:-0}"
-INKLING_PICO12_WK="${INKLING_PICO12_WK:-8}"        # 8 (256 thr/CTA) for higher occupancy on 82 SMs; sweep 8 vs 16 via calibrate_sm120.py
-INKLING_PICO12_WO_MT="${INKLING_PICO12_WO_MT:-2}"  # 2 = 144 CTAs (0.88 resident waves @ 2 CTAs/SM on 82 SMs)
-INKLING_PICO12_STACK1_KV_MT="${INKLING_PICO12_STACK1_KV_MT:-2}"
+INKLING_PICO12_WK="${INKLING_PICO12_WK:-16}"       # 82-SM swept: wk=16 fastest (3.555ms greedy / 4.467ms sampled vs wk8 3.654ms)
+INKLING_PICO12_WO_MT="${INKLING_PICO12_WO_MT:-2}"  # 82-SM swept: mt=2 wins/ties mt=1 across M=1..16 (144 CTAs = 0.88 resident waves)
+INKLING_PICO12_STACK1_KV_MT="${INKLING_PICO12_STACK1_KV_MT:-2}"  # 82-SM swept: kv_mt=2 beats kv_mt=1 (-4.1us @ M=8, -6.5us @ M=16)
 INKLING_PICO12_STACK1_FUSE="${INKLING_PICO12_STACK1_FUSE:-0}"
-INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-}"                       # empty = 82-SM narrow auto (M<=16: S=1; M=17..32: wo/stacked qkvr S=2, plain qkvr S=1)
+INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-}"                       # empty = 82-SM swept narrow auto (M<=16: S=1; M=17..32: qkvr S=2, wo S=3; head S=1)
 INKLING_WIDE_MIN_M_KIND="${INKLING_WIDE_MIN_M_KIND:-qkvr=1}"
-INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"
+INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-qkvr=96,wo=32,head=128}"  # 82-SM swept: cuBLAS beats full wide head above M=64 (clamped 128 for CERT_WIDE)
 INKLING_WIDE_NARROW="${INKLING_WIDE_NARROW:-1}"
 INKLING_DFLASH_PCOPY_MIN_CTX="${INKLING_DFLASH_PCOPY_MIN_CTX:-8192}"
 INKLING_DFLASH_HOT_N="${INKLING_DFLASH_HOT_N:-65536}"
