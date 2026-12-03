@@ -24,6 +24,7 @@ import triton.language as tl
 
 MAX_SPLITS = 64
 _USE_CUDA = os.environ.get("INKLING_VATTN_CUDA", "1").strip().lower() not in ("0", "off", "false", "no")
+_USE_PAIRED_DYN = os.environ.get("INKLING_VATTN_PAIRED_DYN", "1").strip().lower() not in ("0", "off", "false", "no")
 _COMBINE_MIN_SPLITS = int(os.environ.get("INKLING_VATTN_COMBINE_MIN_SPLITS", "0") or 0)
 _CUDA_EXT_CACHE = {}
 
@@ -269,7 +270,7 @@ def combine_gate_sink_cuda(o_partial, m_partial, l_partial, *, gate, sinks, pdl=
         if _COMBINE_MIN_SPLITS > 0:
             if splits < _COMBINE_MIN_SPLITS:
                 return None
-        elif not (splits > 64 or (splits > 16 and tokens >= 16)):
+        elif not (splits > 64 or (splits >= 48 and tokens >= 16)):
             return None
     if (o_partial.dtype != torch.float32 or m_partial.dtype != torch.float32
             or (l_partial is not None and (l_partial.dtype != torch.float32 or not l_partial.is_contiguous()))
@@ -281,3 +282,35 @@ def combine_gate_sink_cuda(o_partial, m_partial, l_partial, *, gate, sinks, pdl=
         return None
     sinks_2d = sinks if sinks.ndim >= 2 else sinks.unsqueeze(0)
     return ext.combine_gate_sink_cuda(o_partial, m_partial, l_partial, gate, sinks_2d, bool(pdl))
+
+
+def paired_dyn_proj_cuda(k_src, k_w, v_src, v_w, *, pdl=True):
+    """Single-launch SM120 m16n8k16 paired projection for global k_dynamic & v_dynamic (T <= 64, K == 2304)."""
+    if not _USE_PAIRED_DYN:
+        return None
+    ext = _cuda_ext(k_src.device)
+    if ext is None or not k_src.is_cuda or not v_src.is_cuda:
+        return None
+    if (
+        k_src.ndim != 2
+        or v_src.ndim != 2
+        or k_src.shape != v_src.shape
+        or not (1 <= k_src.shape[0] <= 64)
+        or k_src.shape[1] != 2304
+        or k_src.dtype != torch.bfloat16
+        or v_src.dtype != torch.bfloat16
+        or k_src.stride(1) != 1
+        or v_src.stride(1) != 1
+        or k_w.ndim != 2
+        or v_w.ndim != 2
+        or k_w.shape != v_w.shape
+        or k_w.shape[1] != 2304
+        or k_w.shape[0] % 8 != 0
+        or k_w.dtype != torch.bfloat16
+        or v_w.dtype != torch.bfloat16
+        or not k_w.is_contiguous()
+        or not v_w.is_contiguous()
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    return ext.paired_dyn_proj_cuda(k_src, k_w, v_src, v_w, bool(pdl))

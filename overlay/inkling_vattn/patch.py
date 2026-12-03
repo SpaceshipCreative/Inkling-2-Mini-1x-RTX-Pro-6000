@@ -46,7 +46,7 @@ R_WIDTH = 128  # the prologue's rel extent must be a multiple of 128
 
 BYPASS_BIAS = ContextVar("inkling_vattn_bypass_bias", default=False)
 
-STATS = {"verify_inkernel": 0, "combine_cuda": 0, "passthrough": 0, "eye_in_capture": 0}
+STATS = {"verify_inkernel": 0, "combine_cuda": 0, "paired_dyn_proj": 0, "passthrough": 0, "eye_in_capture": 0}
 # Prologue r-markers awaiting their attention call: data_ptr -> (weakref to the rel tensor, proj). Several may be
 # pending at once (A prologue, B prologue, A attention); each is consumed by its own attention call.
 _PENDING = {}
@@ -202,6 +202,73 @@ def make_combine_gate_sink(orig):
     return combine_gate_sink
 
 
+def make_decode_prologue(module, orig):
+    from . import ops
+
+    def _decode_prologue(
+        self, q, k, v, r, sources, positions, forward_batch, padded, *, verify=False, shear=None
+    ):
+        if not self.is_local and ops._USE_PAIRED_DYN:
+            k_source, v_source = sources.k.to(k.dtype), sources.v.to(v.dtype)
+            k_proj = self.k_sconv.weight_proj.to(k.dtype)
+            v_proj = self.v_sconv.weight_proj.to(v.dtype)
+            res = ops.paired_dyn_proj_cuda(k_source, k_proj, v_source, v_proj)
+            if res is not None:
+                k_dynamic, v_dynamic = res
+                STATS["paired_dyn_proj"] += 1
+                meta = self.k_sconv._conv_state(forward_batch)
+                k_weight, v_weight = self.k_sconv.static_w, self.v_sconv.static_w
+                tau = self.log_scaling_n_floor is not None
+                group = self.num_tp_heads // self.num_tp_kv_heads
+                return module.attention_prologue(
+                    q,
+                    k,
+                    v,
+                    r,
+                    self.num_tp_heads,
+                    self.num_tp_kv_heads,
+                    self.d_rel,
+                    self.padded_group if padded else group,
+                    k_weight,
+                    v_weight,
+                    self.k_sconv._sconv_cache(),
+                    self.v_sconv._sconv_cache(),
+                    meta.precomputed,
+                    self.q_l2_clip.scale,
+                    self.rel_l2_clip.scale,
+                    self.rel_logits_proj.proj,
+                    forward_batch.seq_lens,
+                    self.is_local,
+                    self.q_l2_clip.threshold,
+                    self.rel_l2_clip.threshold,
+                    self.q_l2_clip.eps,
+                    self.v_norm.eps,
+                    k_dynamic=k_dynamic,
+                    v_dynamic=v_dynamic,
+                    positions=positions if tau else None,
+                    tau_floor=self.log_scaling_n_floor,
+                    tau_alpha=self.log_scaling_alpha,
+                    track_mask=None if verify else forward_batch.mamba_track_mask,
+                    track_indices=None if verify else meta.track_cache_indices,
+                    shear=shear,
+                    verify_windows=(
+                        (
+                            self.k_sconv._intermediate_window(),
+                            self.v_sconv._intermediate_window(),
+                        )
+                        if verify
+                        else None
+                    ),
+                )
+        return orig(
+            self, q, k, v, r, sources, positions, forward_batch, padded, verify=verify, shear=shear
+        )
+
+    _decode_prologue.__wrapped__ = orig
+    _decode_prologue._inkling_vattn = True
+    return _decode_prologue
+
+
 def patch_model(module, levers, max_tokens, bias_min_tokens):
     if getattr(module, "VERIFY_REL_BIAS_MAX_TOKENS", None) != 32:
         raise RuntimeError("inkling_vattn: VERIFY_REL_BIAS_MAX_TOKENS is not the stock 32")
@@ -215,6 +282,10 @@ def patch_model(module, levers, max_tokens, bias_min_tokens):
     orig_comb = getattr(module, "combine_gate_sink", None)
     if orig_comb is not None and not getattr(orig_comb, "_inkling_vattn", False):
         module.combine_gate_sink = make_combine_gate_sink(orig_comb)
+    attn_cls = getattr(module, "Inkling2Attention", None)
+    orig_dp = getattr(attn_cls, "_decode_prologue", None) if attn_cls is not None else None
+    if orig_dp is not None and not getattr(orig_dp, "_inkling_vattn", False):
+        attn_cls._decode_prologue = make_decode_prologue(module, orig_dp)
 
 
 def patch_ops(module):
