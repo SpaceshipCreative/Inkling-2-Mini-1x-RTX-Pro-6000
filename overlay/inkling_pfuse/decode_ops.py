@@ -9,6 +9,7 @@ Provides bit-exact (0 differing bits vs stock SGLang) decode/target-verify fusio
 All buffers come from the PyTorch caching allocator with zero host-device syncs: CUDA-graph safe.
 """
 
+import os
 import torch
 import triton
 
@@ -18,6 +19,7 @@ MAX_SOURCES = 6
 NBP = 2
 EPS_ATTN_RES = 1e-6
 EPS_CTRL = 1e-6
+_USE_CUDA_MIX = os.environ.get("INKLING_PFUSE_CUDA_MIX", "1").strip().lower() not in ("0", "off", "false", "no")
 
 _SM12X_CACHE = {}
 _EXT = None
@@ -155,53 +157,64 @@ def loop_mix_decode(
         **launch,
     )
 
-    out = torch.empty((num, tokens, width), dtype=torch.float32, device=dest.device)
-    # 16x64/w4 is bit-exact and faster for T<=16, num==1 (T<=64), and T>=48; 32x64/w8 wins num==3 at T=17..47.
-    dec_mix = (tokens <= 16) or (num == 1) or (tokens >= 48)
-    mix_m, mix_n = (16, 64) if dec_mix else (32, 64)
-    row_blocks, col_tiles = triton.cdiv(tokens, mix_m), triton.cdiv(width, mix_n)
-    tiles_per_program = (
-        1
-        if dec_mix
-        else max(1, col_tiles * row_blocks * num // (12 * k["sm_count"](dest.device.index)))
-    )
-    dest_stride = 0 if dest.shape[0] == 1 else tokens * width
-    msg_stride = tokens * width
-    k["mix"][(row_blocks, num, triton.cdiv(col_tiles, tiles_per_program))](
-        partials,
-        gain,
-        forget,
-        dest,
-        msg,
-        out,
-        tokens,
-        dest_stride,
-        msg_stride,
-        width,
-        rank,
-        max(16, triton.next_power_of_2(rank)),
-        groups,
-        mix_m,
-        mix_n,
-        tiles_per_program * mix_n,
-        1 if dec_mix else 3,
-        pdl,
-        num_warps=4 if dec_mix else 8,
-        enable_fp_fusion=False,
-        **launch,
-    )
+    if (
+        _USE_CUDA_MIX
+        and rank == 64
+        and groups == 5
+        and width == D
+        and num in (1, 3)
+        and not (tokens == 16 and num == 3)
+        and gain.dtype == torch.bfloat16
+        and forget.dtype == torch.bfloat16
+        and gain.is_contiguous()
+        and forget.is_contiguous()
+        and (gain.data_ptr() & 15) == 0
+        and (forget.data_ptr() & 15) == 0
+    ):
+        out = ext.controller_mix_decode_cuda(partials, gain, forget, dest, msg, pdl)
+    else:
+        out = torch.empty((num, tokens, width), dtype=torch.float32, device=dest.device)
+        # 16x64/w4 is bit-exact and faster for T<=16, num==1 (T<=64), and T>=48; 32x64/w8 wins num==3 at T=17..47.
+        dec_mix = (tokens <= 16) or (num == 1) or (tokens >= 48)
+        mix_m, mix_n = (16, 64) if dec_mix else (32, 64)
+        row_blocks, col_tiles = triton.cdiv(tokens, mix_m), triton.cdiv(width, mix_n)
+        tiles_per_program = (
+            1
+            if dec_mix
+            else max(1, col_tiles * row_blocks * num // (12 * k["sm_count"](dest.device.index)))
+        )
+        dest_stride = 0 if dest.shape[0] == 1 else tokens * width
+        msg_stride = tokens * width
+        k["mix"][(row_blocks, num, triton.cdiv(col_tiles, tiles_per_program))](
+            partials,
+            gain,
+            forget,
+            dest,
+            msg,
+            out,
+            tokens,
+            dest_stride,
+            msg_stride,
+            width,
+            rank,
+            max(16, triton.next_power_of_2(rank)),
+            groups,
+            mix_m,
+            mix_n,
+            tiles_per_program * mix_n,
+            1 if dec_mix else 3,
+            pdl,
+            num_warps=4 if dec_mix else 8,
+            enable_fp_fusion=False,
+            **launch,
+        )
 
+    if len(norm_weights) in (1, 3) and all(
+        w.dtype == torch.bfloat16 and w.is_contiguous() and (w.data_ptr() & 7) == 0 for w in norm_weights
+    ):
+        return ext.rms_norm_decode_bf16_cuda(out, list(norm_weights), float(eps_norm), pdl)
     if len(norm_weights) == 1:
         return k["rms_norm"](out[0], norm_weights[0], eps=eps_norm, output_dtype=torch.bfloat16)
-    if norm_weights[0] is norm_weights[1] and norm_weights[0] is norm_weights[2]:
-        return (
-            k["rms_norm"](
-                out.view(num * tokens, width),
-                norm_weights[0],
-                eps=eps_norm,
-                output_dtype=torch.bfloat16,
-            ).view(num, tokens, width)
-        )
     return ext.rms_norm_multi3_bf16_cuda(
         out, norm_weights[0], norm_weights[1], norm_weights[2], float(eps_norm), pdl
     )
