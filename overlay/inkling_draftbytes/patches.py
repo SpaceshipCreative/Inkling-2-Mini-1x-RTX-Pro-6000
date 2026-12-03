@@ -464,8 +464,13 @@ def _w8_method_class(cls):
                 and x.shape[-1] == pack.k
                 and 0 < x.numel() // x.shape[-1] <= STATE.opts.w8_max_m
             ):
+                rows = x.numel() // x.shape[-1]
+                if w8gemv.sm120_eligible(pack, rows, x.device) and w8gemv.bias_ok(bias, pack.n):
+                    y = w8gemv.linear_sm120(x, pack, bias)
+                    if y is not None:
+                        return y
                 cfg = getattr(layer, "_idb_w8g", 0)
-                if cfg and x.numel() // x.shape[-1] <= w8gemv.MAX_ROWS and w8gemv.bias_ok(bias, pack.n):
+                if cfg and rows <= w8gemv.MAX_ROWS and w8gemv.bias_ok(bias, pack.n):
                     return w8gemv.linear(x, pack, bias, cfg)
                 if STATE.opts.w8tile:
                     # mx: one MMA chain per output whatever the tile; row/gN scale each BK partial, so keep their BK

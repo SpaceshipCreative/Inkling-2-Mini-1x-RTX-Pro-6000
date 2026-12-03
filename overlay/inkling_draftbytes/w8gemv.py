@@ -70,44 +70,67 @@ def prepare_sm120(device, cache_dir: str | None = None):
     return ext
 
 
-def _sm120_plan(pack, rows: int):
-    """Return (kind, args) for SM120 fast path where it beats b12x / Triton, else None.
+def sm120_pack_eligible(pack) -> bool:
+    """Return True if pack layout is eligible for SM120 GEMV kernels (does not require N % 128 == 0)."""
+    from .quant import SCALE_E8M0, SCALE_FP32
 
-    Verified cold-L2 SM120 winners on RTX PRO 6000 (0.000000 cosine error vs FP32 dequant ref):
-      - o_proj (2304x4096) & down (2304x6912): 1.38x-1.72x vs b12x across M=1..32
-      - qkv (6144x2304) & gate_up (13824x2304): 1.05x-1.25x vs b12x across M=1..16
+    if pack is None or pack.k % 128 != 0 or pack.n % 16 != 0:
+        return False
+    if pack.q.element_size() != 1 or not pack.q.is_contiguous() or pack.q.data_ptr() % 16 != 0:
+        return False
+    if pack.scale is None or not pack.scale.is_contiguous():
+        return False
+    if pack.scale_kind == SCALE_E8M0 and pack.group == 32:
+        return pack.scale.data_ptr() % 4 == 0
+    if pack.scale_kind == SCALE_FP32 and pack.group == pack.k and pack.scale.numel() == pack.n:
+        return pack.scale.data_ptr() % 16 == 0
+    return False
+
+
+def _sm120_plan(pack, rows: int):
+    """Return (kind, args) for SM120 fast path where it beats b12x / Triton / old w8gemv, else None.
+
+    Verified cold-L2 CUDA-graphed SM120 winners on RTX PRO 6000 (0.000000 cosine error vs FP32 dequant ref):
+      - conv_proj (576x2304, N%128!=0): 8.19us vs 20.48-22.53us old w8gemv (2.5-2.75x) and 10.24us bf16 @ M=32
+      - o_proj (2304x4096) & down (2304x6912): 1.38x-2.00x vs b12x across M=1..32
+      - qkv (6144x2304): narrow(1,8) @ M<=8 (18.4us), b12x @ M=9..32 (18.4us)
+      - gate_up (13824x2304): narrow(1,8) @ M<=8, narrow(2,4) @ M=9..16 (30.7us), b12x @ M=17..32
       - hot8 (16384x2304 FP8 row-scaled): 1.01x-1.24x vs Triton across M=1..64
     """
     from .quant import SCALE_E8M0, SCALE_FP32
 
-    if rows <= 0 or pack.k % 128 != 0 or pack.n % 16 != 0:
-        return None
-    if pack.q.element_size() != 1 or not pack.q.is_contiguous() or pack.q.data_ptr() % 16 != 0:
-        return None
-    if pack.scale is None or not pack.scale.is_contiguous():
+    if rows <= 0 or not sm120_pack_eligible(pack):
         return None
 
     n, k = pack.n, pack.k
     if pack.scale_kind == SCALE_E8M0 and pack.group == 32:
-        if pack.scale.data_ptr() % 4 != 0:
-            return None
         if n <= 2304 and k >= 4096:
             if rows <= 8:
-                return ("narrow", (1, 8)) if k <= 4096 else ("smem", (5, 8, 1))
+                return ("narrow", (1, 8)) if k <= 4096 else ("smem", (6, 8, 1))
             if rows <= 16:
                 return ("smem", (4 if k <= 4096 else 5, 8, 1))
             if rows <= 32:
                 return ("smem", (5, 4, 2))
             return None
+        if n <= 1024:
+            if rows <= 8:
+                return ("narrow", (1, 8)) if n < 1024 else ("narrow", (1, 4))
+            if rows <= 32:
+                return ("smem", (6 if n < 1024 else 4, 4, 1))
+            return None
+        if rows <= 8:
+            return ("narrow", (1, 8))
         if rows <= 16:
+            if n <= 4096:
+                return ("narrow", (1, 4))
             if n <= 8192:
-                return ("narrow", (1, 4 if rows <= 8 else 2))
-            return ("narrow", (1, 8)) if rows <= 8 else ("narrow", (2, 2))
+                return None  # b12x wins on qkv (6144x2304) at M=9..16
+            return ("narrow", (2, 4))
+        if rows <= 32 and n <= 4096:
+            return ("narrow", (1, 4))
         return None
 
     if pack.scale_kind == SCALE_FP32 and pack.group == k and pack.scale.numel() == n:
-        if pack.scale.data_ptr() % 16 != 0:
-            return None
         if rows <= 8:
             return ("smem", (1, 8, 1))
         if rows <= 16:
