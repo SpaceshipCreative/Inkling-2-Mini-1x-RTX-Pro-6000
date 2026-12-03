@@ -453,16 +453,19 @@ def _gate_ok(visit, call):
     return ok
 
 
-def gate_begin(q, out):
-    """For a packed (KV12S) global prefill reader: the gate / sinks / y kwargs of a gated launch when this visit's
-    gate_sink can take the kernel's y (INKLING_ATTN_GATE=all, whole-visit rows, kernel layouts), else None. The
-    caller launches with them and then calls gate_commit(g, out)."""
+def gate_begin(q, out, *, local=False):
+    """For a packed (KV12S global or MXFP8 SWA) prefill reader: the gate / sinks / y kwargs of a gated launch when
+    this visit's gate_sink can take the kernel's y (INKLING_ATTN_GATE=1/all, whole-visit rows, kernel layouts), else
+    None. The caller launches with them and then calls gate_commit(g, out)."""
     import torch
 
-    if not GATE_ALL:
+    if local:
+        if not GATE:
+            return None
+    elif not GATE_ALL:
         return None
     visit = _CTX.get()
-    if visit is None or visit.local or visit.gated is not None or out is None:
+    if visit is None or bool(visit.local) != bool(local) or visit.gated is not None or out is None:
         return None
     if not _gate_ok(visit, {"q": q, "out": out}):
         return None
@@ -475,7 +478,8 @@ def gate_commit(g, out):
     visit = g["_visit"]
     visit.gated = (out, g["y"])
     STATS["gated"] += 1
-    _log_once("gated_first_global", f"first gated global prefill launch ({visit.tokens} rows, packed reader)")
+    kind = "SWA" if visit.local else "global"
+    _log_once(f"gated_first_{kind}", f"first gated {kind} prefill launch ({visit.tokens} rows, packed reader)")
 
 
 def make_gate_sink(stock):

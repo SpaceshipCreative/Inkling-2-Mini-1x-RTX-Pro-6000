@@ -146,12 +146,16 @@ def _patch_moe_forward(moe_mod, min_tokens: int, use_w13: bool = False) -> None:
             and self.w13_weight.shape[2] * 2 == 2304
             and offsets.numel() - 1 <= 128
         ):
+            w13_scale = self.w13_scale
+            if w13_scale.stride() == (0,) * w13_scale.ndim:
+                import inkling_scodes
+                w13_scale = inkling_scodes.materialize_scale(w13_scale, self.w13_weight.shape[0])
             values, scales, amax = kernel.w13_swiglu_quant_1152(
                 torch,
                 values,
                 scales,
                 self.w13_weight,
-                self.w13_scale,
+                w13_scale,
                 offsets,
                 amax,
                 self.w13_amax,
@@ -179,12 +183,16 @@ def _patch_moe_forward(moe_mod, min_tokens: int, use_w13: bool = False) -> None:
                 gate_cap=self.gate_cap,
                 up_cap=self.up_cap,
             )
+        w2_scale = self.w2_scale
+        if w2_scale.stride() == (0,) * w2_scale.ndim:
+            import inkling_scodes
+            w2_scale = inkling_scodes.materialize_scale(w2_scale, self.w2_weight.shape[0])
         out = kernel.w2_combine_bf16(
             torch,
             values,
             scales,
             self.w2_weight,
-            self.w2_scale,
+            w2_scale,
             offsets,
             amax,
             self.w2_amax,

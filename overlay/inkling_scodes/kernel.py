@@ -20,6 +20,21 @@ _module = None
 _workspaces = {}
 _pair_cursors = {}
 _sm_counts = {}
+_decode_scratch = {}
+
+
+def decode_swizzled(torch, codes, bases, esc_map, esc_words, expert_stride, experts, n, k, dtype):
+    """Expand compact (codes, bases, esc_map, esc_words) into a shared 1-layer [E, n * k/16] swizzled scale buffer."""
+    need = experts * n * (k // 16)
+    dev = codes.device
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    buf = _decode_scratch.get(idx)
+    if buf is None or buf.numel() < need:
+        buf = torch.empty(need, dtype=torch.uint8, device=dev)
+        _decode_scratch[idx] = buf
+    out_u8 = buf[:need]
+    module().scodes_decode_swizzled(codes, bases, esc_map, esc_words, out_u8, experts, n, k, expert_stride)
+    return out_u8.view(dtype).view(experts, n * (k // 16))
 
 
 def sources():
@@ -105,11 +120,11 @@ def alloc_pair_slots(torch, device):
 
 
 def grouped_gemm(torch, values, scales, weight, weight_scales, offsets, codes, bases, expert_stride,
-                 tile_n, tile_k, out):
+                 tile_n, tile_k, out, esc_map=None, esc_words=None):
     """out[rows, n] (BF16) = raw accumulators of the swap_ab grouped NVFP4 GEMM, weight scales from the codes.
 
     values [rows, k/2] u8, scales: activation scales as for FlashInfer, weight [E, n, k/2] u8, weight_scales: the
-    stock swizzled scales (read only for escape words), offsets int32 [E+1]."""
+    stock swizzled scales (or 1-byte stub when esc_map/esc_words provided), offsets int32 [E+1]."""
     if (tile_n, tile_k) not in TILES:
         raise ValueError(f"inkling_scodes: no instantiation for tile {tile_n}x{tile_k}")
     experts, n, half_k = weight.shape
@@ -124,11 +139,16 @@ def grouped_gemm(torch, values, scales, weight, weight_scales, offsets, codes, b
             or expert_stride != (n // 128) * (k // 128) * 640 or offsets.numel() != experts + 1
             or tuple(out.shape) != (values.shape[0], n)):
         raise ValueError("inkling_scodes: inconsistent shapes for the scale-code GEMM")
+    (int_ws, float_ws, *_), _ = _workspace(torch, dev)
+    if esc_map is not None and esc_words is not None:
+        module().scodes_group_gemm_nvfp4_compact(
+            int_ws, float_ws, values, weight, scales, weight_scales.view(torch.uint8), out, offsets,
+            codes, bases, esc_map, esc_words, n, k, tile_n, tile_k, expert_stride, 0)
+        return out
     # The stock swizzled scales are read for escape words: same device, contiguous bytes, whole and aligned.
     if (weight_scales.device != dev or weight_scales.element_size() != 1 or not weight_scales.is_contiguous()
             or weight_scales.numel() != experts * n * (k // 16) or weight_scales.data_ptr() % 16):
         raise ValueError("inkling_scodes: weight_scales must be the contiguous swizzled [E, n * k/16] scale bytes")
-    (int_ws, float_ws, *_), _ = _workspace(torch, dev)
     module().scodes_group_gemm_nvfp4(
         int_ws, float_ws, values, weight, scales, weight_scales.view(torch.uint8), out, offsets,
         codes, bases, n, k, tile_n, tile_k, expert_stride)
@@ -136,8 +156,13 @@ def grouped_gemm(torch, values, scales, weight, weight_scales, offsets, codes, b
 
 
 def grouped_gemm_precomputed(torch, int_ws_slot, float_ws, values, scales, weight, weight_scales, offsets, codes,
-                             bases, expert_stride, n, k, tile_n, tile_k, out):
+                             bases, expert_stride, n, k, tile_n, tile_k, out, esc_map=None, esc_words=None):
     """Run ScodesGroupGemm directly from precomputed CUTLASS descriptors in int_ws_slot (zero args kernel launch)."""
+    if esc_map is not None and esc_words is not None:
+        module().scodes_group_gemm_nvfp4_compact(
+            int_ws_slot, float_ws, values, weight, scales, weight_scales.view(torch.uint8), out, offsets,
+            codes, bases, esc_map, esc_words, n, k, tile_n, tile_k, expert_stride, 1)
+        return out
     module().scodes_group_gemm_nvfp4_precomputed(
         int_ws_slot, float_ws, values, weight, scales, weight_scales.view(torch.uint8), out, offsets,
         codes, bases, n, k, tile_n, tile_k, expert_stride)

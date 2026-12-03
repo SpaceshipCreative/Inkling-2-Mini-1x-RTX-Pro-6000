@@ -114,6 +114,39 @@ def decode(torch, codes, bases, n, k, stock=None):
     return out.to(torch.uint8).reshape(e, n * (k // 16))
 
 
+def build_escape_table(torch, swz, bases, n, k):
+    """Extract compact per-escape-row swizzled SFA words so raw weight_scales can be freed bit-exactly.
+
+    Returns (esc_map uint16 [E, n], esc_words uint32 [max(1, num_esc), (k // 128) * 2]).
+    """
+    e, mt, kg, kt = _shapes(swz, n, k)
+    dev = swz.device
+    esc_mask = (bases & 0x80) != 0  # [E, n]
+    num_esc = int(esc_mask.sum().item())
+    if num_esc > 65535:
+        raise ScodesError(f"too many escape rows ({num_esc} > 65535) for uint16 esc_map")
+    esc_map = torch.zeros((e, n), dtype=torch.int16, device=dev)
+    if num_esc == 0:
+        esc_words = torch.zeros((1, kt * 2), dtype=torch.int32, device=dev)
+        return esc_map.view(torch.uint16), esc_words.view(torch.uint32)
+    flat_idx = torch.nonzero(esc_mask.reshape(-1), as_tuple=False).squeeze(1)
+    esc_map_i32 = torch.zeros(e * n, dtype=torch.int32, device=dev)
+    esc_map_i32[flat_idx] = torch.arange(num_esc, dtype=torch.int32, device=dev)
+    esc_map = esc_map_i32.to(torch.uint16).reshape(e, n)
+    # Swizzled bytes: [E, mt, kt, kg_local=2, r32=32, r4=4, 4 bytes] -> logical row = mt*128 + r4*32 + r32.
+    s = swz.contiguous().view(torch.uint8).reshape(e, mt, kt, 2, 32, 4, 4)
+    # Gather only escape rows without materializing a full [E, n, kt*2, 4] copy on GPU.
+    row_e = flat_idx // n
+    row_n = flat_idx % n
+    row_mt = row_n >> 7
+    row_rem = row_n & 127
+    row_r4 = row_rem >> 5
+    row_r32 = row_rem & 31
+    picked = s[row_e, row_mt, :, :, row_r32, row_r4, :].contiguous()  # [num_esc, kt, 2, 4] uint8
+    esc_words = picked.reshape(num_esc, kt * 2, 4).view(torch.int32).squeeze(-1).contiguous()
+    return esc_map, esc_words
+
+
 def stats(torch, swz, n, k):
     """Byte budget of one tensor: raw scale bytes, coded bytes (codes + bases), rows over the 5-bit range."""
     logical = logical_from_swizzled(torch, swz.contiguous().view(torch.uint8), n, k).to(torch.int16)

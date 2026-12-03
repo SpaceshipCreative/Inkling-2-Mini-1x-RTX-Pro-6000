@@ -64,11 +64,11 @@ def fixed_bytes(running, verify_rows, *, overlap, heads=HEADS, visits=VISITS):
     """Packed bytes outside the per-token envelopes, charged before the token budget."""
     from . import side_count
     from .patch import _FA4_WORKSPACE, _bf16_scratch_mode, _prefix_scratch_bytes, _scratch_pages
-    from .storage import EVENT_WORDS, FALLBACK_PAGES
+    from .storage import EVENT_WORDS, FALLBACK_PAGES, KV_FORMAT, overflow_heads_default
 
     if _FA4_WORKSPACE:
         raise IncompatibleImage("inkling_kv12s: INKLING_KV12S_FA4_WORKSPACE is not supported on the static pools")
-    overflow = side_count("INKLING_KV12S_OVERFLOW_HEADS", "2048", 1)
+    overflow = overflow_heads_default()
     slots = stage_slots(running, verify_rows, overlap=overlap) + FALLBACK_PAGES
     lanes = visits * (arenas_bytes(heads, slots, overflow) + 4 * (slots + overflow + EVENT_WORDS))
     smode = _bf16_scratch_mode()
@@ -118,8 +118,10 @@ def make_pool_class():
                     or self.v_head_dim != DIM or self.layer_num != VISITS or self.post_capture_active
                     or self.use_hnd or self.is_quantized_kv_cache):
                 raise IncompatibleImage("inkling_kv12s expects eight global BF16 visits with 128-wide heads/pages")
+            from .storage import KV_FORMAT, overflow_heads_default
+
             heads = self.head_num
-            overflow = side_count("INKLING_KV12S_OVERFLOW_HEADS", "2048", 1)
+            overflow = overflow_heads_default()
             slots = stage_slots(cfg["running"], cfg["verify_rows"], overlap=cfg["overlap"])
             envelope = Layout(heads).size
             stride = envelope * self.layer_num
@@ -146,9 +148,10 @@ def make_pool_class():
             if scratch_pages > 0 and not _PREFIX_SCRATCH:
                 _PREFIX_SCRATCH.append(PrefixScratch(scratch_pages, heads, self.device, mode=smode))
             GUARD[:] = [SideGuard(self.layers, locks, events, prefill_tokens=cfg["prefill_tokens"], page=PAGE)]
-            LOG.info("inkling_kv12s: static packed store, %d visits x %d pages, %d B/token, %d staging slots "
-                     "per visit, prefix scratch %d pages (bf16_mode=%s, %.2f GiB)", self.layer_num, self.num_pages,
-                     stride // PAGE, slots, scratch_pages, smode,
+            LOG.info("inkling_kv12s: static packed store (%s), %d visits x %d pages, %d B/token, %d staging slots "
+                     "per visit, %d overflow heads, prefix scratch %d pages (bf16_mode=%s, %.2f GiB)",
+                     KV_FORMAT, self.layer_num, self.num_pages,
+                     stride // PAGE, slots, overflow, scratch_pages, smode,
                      PrefixScratch.nbytes(scratch_pages, heads, mode=smode) / 2**30)
 
         def get_kv_size_bytes(self):
@@ -159,7 +162,57 @@ def make_pool_class():
 
         get_key_buffer = get_value_buffer = get_kv_buffer = _refuse
         get_contiguous_buf_infos = get_cpu_copy = load_cpu_copy = move_kv_cache = _refuse
-        get_device_pool_infos = _refuse
+
+        def get_device_pool_infos(self):
+            if not self.layers or self.layers[0].layout.mode == 0:
+                raise RuntimeError(
+                    "inkling_kv12s: HiCache host offload requires a self-contained KV format (kv8m or kv8k4v)"
+                )
+            from sglang.srt.mem_cache.device_pool_info import (
+                DevicePoolInfo,
+                KVBufferLayout,
+                KVBuffers,
+                MHABufferInfo,
+                PageEnvelopeBufferInfo,
+            )
+            from sglang.srt.mem_cache.hicache_storage import PoolName
+
+            empty = tuple(
+                torch.empty((0,), dtype=self.store_dtype, device=self.device)
+                for _ in range(self.layer_num)
+            )
+            ptrs = torch.tensor([t.data_ptr() for t in empty], dtype=torch.int64, device=self.device)
+            envelope = PageEnvelopeBufferInfo(
+                allocation=self.raw,
+                registration_bytes=self.raw.nbytes,
+                pages=self.raw.view(self.num_pages, self.page_bytes),
+                page_size=self.page_size,
+                grow_direction="up",
+            )
+            layer_ids = (
+                tuple(self.model_layer_ids)
+                if getattr(self, "model_layer_ids", None)
+                else tuple(range(self.start_layer, self.start_layer + self.layer_num))
+            )
+            return (
+                DevicePoolInfo(
+                    pool_name=PoolName.KV,
+                    indices_from_pool=PoolName.KV,
+                    layer_ids=layer_ids,
+                    buffer_info=MHABufferInfo(
+                        buffers=KVBuffers(
+                            k=empty, v=empty, k_data_ptrs=ptrs, v_data_ptrs=ptrs, layout=KVBufferLayout.NHD,
+                        ),
+                        page_size=self.page_size,
+                        head_num=self.head_num,
+                        head_dim=DIM,
+                        v_head_dim=DIM,
+                        dtype=self.store_dtype,
+                        device=self.device,
+                        page_envelope=envelope,
+                    ),
+                ),
+            )
 
         def get_v_head_dim(self):
             return DIM

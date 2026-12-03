@@ -179,6 +179,30 @@ def prefill_attention_mx_packed(q, layer, ids, ends, num_dst, k_bf16, local_page
     return (out, lse) if y is None else (y, lse)
 
 
+def swa_mxfp8_prefill_attention(q, layer, page_table, cu_seqlens_q, seqused_k, softmax_scale, window_left, *,
+                                r, proj, out=None, lse=None, warps=None, w8_from=None, gate=None, sinks=None, y=None,
+                                zero_tail=True):
+    """Fused projected-bias sliding-window prefill reading page-major MXFP8 SWA KV directly."""
+    import torch
+
+    t, heads, _ = q.shape
+    if out is None:
+        out = torch.empty((t, heads, HEAD_DIM), dtype=torch.float32, device=q.device)
+    if lse is None:
+        lse = torch.empty((heads, t), dtype=torch.float32, device=q.device)
+    if r.stride(-1) != 1:
+        r = r.contiguous()
+    ext = build.load()
+    projp, projp_ready = get_packed_proj(ext, proj, packed=PACKED_PROJ)
+    planes = [layer.fp8, layer.sf]
+    wl = int(window_left)
+    ext.fwd(q, layer.raw, layer.raw, page_table, cu_seqlens_q, seqused_k, r, proj, out, lse,
+            float(softmax_scale), wl, projp, WARPS if warps is None else int(warps), planes,
+            W8_FROM if w8_from is None else int(w8_from), gate=gate, sinks=sinks, y=y, zero_tail=bool(zero_tail),
+            projp_ready=projp_ready)
+    return (out, lse) if y is None else (y, lse)
+
+
 def packed_prefill_attention(q, layer, page_table, cu_seqlens_q, seqused_k, softmax_scale, *,
                              r, proj, out=None, warps=None, w8_from=None, gate=None, sinks=None, y=None,
                              zero_tail=True):

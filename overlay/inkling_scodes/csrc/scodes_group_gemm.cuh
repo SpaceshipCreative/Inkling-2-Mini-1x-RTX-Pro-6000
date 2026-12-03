@@ -291,6 +291,8 @@ cudaError_t ScodesGroupGemm(ScodesArgs const& a) {
                                      hw_info};
   arguments.mainloop.scodes_codes = a.codes;
   arguments.mainloop.scodes_bases = a.bases;
+  arguments.mainloop.scodes_esc_map = a.esc_map;
+  arguments.mainloop.scodes_esc_words = a.esc_words;
   arguments.mainloop.scodes_expert_stride = a.expert_stride;
   arguments.mainloop.scodes_chunks = a.k / 128;
   arguments.mainloop.scodes_rows = a.n;
