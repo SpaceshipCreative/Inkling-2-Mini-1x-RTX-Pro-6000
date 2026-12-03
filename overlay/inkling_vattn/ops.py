@@ -17,11 +17,33 @@ Math as stock: s = q.k * scale + bias (FP32), bias = 0 beyond the extent, causal
 online softmax with exp2, P rounded to the V dtype for PV, FP32 partial o / max / sum per split.
 """
 
+import os
 import torch
 import triton
 import triton.language as tl
 
 MAX_SPLITS = 64
+_USE_CUDA = os.environ.get("INKLING_VATTN_CUDA", "1").strip().lower() not in ("0", "off", "false", "no")
+_COMBINE_MIN_SPLITS = int(os.environ.get("INKLING_VATTN_COMBINE_MIN_SPLITS", "0") or 0)
+_CUDA_EXT_CACHE = {}
+
+
+def _cuda_ext(device):
+    if not _USE_CUDA:
+        return None
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _CUDA_EXT_CACHE.get(idx)
+    if cached is not None:
+        return cached if cached is not False else None
+    major, _ = torch.cuda.get_device_capability(idx)
+    if major != 12:
+        _CUDA_EXT_CACHE[idx] = False
+        return None
+    from . import build
+
+    ext = build.load(cache_dir=os.environ.get("INKLING_VATTN_CACHE") or None)
+    _CUDA_EXT_CACHE[idx] = ext
+    return ext
 
 
 @triton.jit
@@ -228,3 +250,34 @@ def inkernel_bias_partials(q, k_cache, v_cache, page_table, seqused_k, r, proj, 
         num_warps=4, num_stages=stages, launch_pdl=True,
     )
     return o, m, l
+
+
+def combine_gate_sink_cuda(o_partial, m_partial, l_partial, *, gate, sinks, pdl=True, force=False):
+    """Bit-exact SM120 CUDA zero-barrier combine_gate_sink (splits <= 128). Returns None if unsupported
+    or where stock Triton static-unroll is already faster."""
+    ext = _cuda_ext(o_partial.device)
+    if ext is None or not o_partial.is_cuda:
+        return None
+    splits = o_partial.shape[0]
+    if splits <= 0 or splits > 128:
+        return None
+    heads, d = o_partial.shape[-2], o_partial.shape[-1]
+    if d != 128:
+        return None
+    tokens = o_partial.numel() // (splits * heads * d)
+    if not force:
+        if _COMBINE_MIN_SPLITS > 0:
+            if splits < _COMBINE_MIN_SPLITS:
+                return None
+        elif not (splits > 64 or (splits > 16 and tokens >= 16)):
+            return None
+    if (o_partial.dtype != torch.float32 or m_partial.dtype != torch.float32
+            or (l_partial is not None and (l_partial.dtype != torch.float32 or not l_partial.is_contiguous()))
+            or not o_partial.is_contiguous()
+            or gate.dtype != torch.bfloat16 or gate.stride(-1) != 1
+            or sinks.dtype not in (torch.float32, torch.bfloat16) or sinks.stride(-1) != 1):
+        return None
+    if gate.ndim == 3 and (gate.stride(1) != d or gate.stride(2) != 1):
+        return None
+    sinks_2d = sinks if sinks.ndim >= 2 else sinks.unsqueeze(0)
+    return ext.combine_gate_sink_cuda(o_partial, m_partial, l_partial, gate, sinks_2d, bool(pdl))
