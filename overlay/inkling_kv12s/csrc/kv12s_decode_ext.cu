@@ -1091,9 +1091,367 @@ std::tuple<int, int, int, int> kernel_info(int device_idx, int rows, bool inkern
                          static_cast<int>(attr.sharedSizeBytes), blocks_per_sm);
 }
 
+// ===========================================================================
+// Native SM120 CUDA 12-bit KV page packer (bit-exact with Triton device._pack):
+//   - Scans 128 locations per CTA (992 CTAs instead of 126,976 CTAs at T=7936!)
+//   - Stages 128x128 BF16 page-head in 32 KiB SMEM via coalesced uint4 loads
+//   - Packs in ~48 regs (3 CTAs/SM vs Triton's 255 regs / 1 CTA/SM) with
+//     coalesced uint32 SM stores and uint16 EX stores.
+// ===========================================================================
+struct PackParams {
+  const void* loc;
+  const int16_t* k;
+  const int16_t* v;
+  uint8_t* sm;
+  uint8_t* ex;
+  int32_t* esc;
+  int32_t* off;
+  int32_t* refs;
+  const int32_t* flags;
+  const int16_t* stage;
+  int16_t* overflow;
+  int32_t* locks;
+  int32_t* fail;
+  int n_rows;
+  int npages;
+  int heads;
+  long long stride;
+  long long k0, k1, v0, v1;
+  int overflow_slots;
+  int live;
+};
+
+__device__ __forceinline__ void kv12_escape(uint32_t bits, uint32_t& e4, uint32_t& is_esc) {
+  uint32_t exp = (bits >> 7) & 255u;
+  bool is_inline = (exp >= 116u) && (exp < 131u);
+  e4 = is_inline ? (exp - 116u) : 15u;
+  is_esc = (exp != 0u && !is_inline) ? 1u : 0u;
+}
+
+__device__ __forceinline__ uint32_t kv12_sm(uint32_t bits) {
+  return ((bits >> 8) & 128u) | (bits & 127u);
+}
+
+template <typename LocT, bool PROMOTE, bool FORCE>
+__global__ void __launch_bounds__(128, 3) k_kv12s_pack_sm120(const PackParams p) {
+  constexpr int kCap = 64;
+  constexpr int kChunk = 32;
+  constexpr int kShift = 8;
+  constexpr int kCountMask = 255;
+
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane_t = tid & 31;
+  const int head = blockIdx.y;
+  const int kind = blockIdx.z;
+  const int lane_id = head * 2 + kind;
+
+  __shared__ __align__(16) uint16_t s_data[128][128];  // 32 KiB
+  __shared__ int s_matches[128];
+  __shared__ int s_nmatch;
+  __shared__ int s_row_cnt[128];
+  __shared__ int s_row_off[129];
+  __shared__ int s_warp_tot[4];
+  __shared__ int s_ov_slot;
+
+  const LocT* loc_ptr = reinterpret_cast<const LocT*>(p.loc);
+
+  int nmatch = 0;
+  if constexpr (PROMOTE) {
+    int i = blockIdx.x;
+    if (i >= p.n_rows) return;
+    if (tid == 0) {
+      int64_t pg = static_cast<int64_t>(loc_ptr[i]);
+      if (pg > 0 && pg < p.npages) {
+        s_matches[0] = i;
+        s_nmatch = 1;
+      } else {
+        s_nmatch = 0;
+      }
+    }
+    __syncthreads();
+    nmatch = s_nmatch;
+  } else {
+    if (tid == 0) s_nmatch = 0;
+    __syncthreads();
+    int i = blockIdx.x * 128 + tid;
+    if (i < p.n_rows) {
+      int64_t lc = static_cast<int64_t>(loc_ptr[i]);
+      int64_t pg = lc >> 7;
+      if (lc >= 128 && pg < p.npages && (lc & 127) == 127) {
+        int idx = atomicAdd(&s_nmatch, 1);
+        s_matches[idx] = i;
+      }
+    }
+    __syncthreads();
+    nmatch = s_nmatch;
+  }
+  if (nmatch == 0) return;
+
+  for (int m_idx = 0; m_idx < nmatch; ++m_idx) {
+    const int i = s_matches[m_idx];
+    const int64_t lc = static_cast<int64_t>(loc_ptr[i]);
+    const int64_t page = PROMOTE ? lc : (lc >> 7);
+    const int64_t base = page * p.stride;
+    const int32_t flags = __ldg(p.flags + (base >> 2));
+    bool direct = false;
+    if constexpr (!PROMOTE) {
+      int start_i = i - 127;
+      if (start_i >= 0) {
+        int64_t lo_val = static_cast<int64_t>(loc_ptr[start_i]);
+        direct = (lo_val == lc - 127);
+      }
+    }
+    if constexpr (PROMOTE) {
+      if (!(flags >= 2 && ((flags & kCountMask) == 129) && ((flags >> kShift) < p.live))) {
+        continue;
+      }
+    } else {
+      if (!(flags >= 2 || direct)) {
+        continue;
+      }
+    }
+
+    // Pass 1: Load 128x128 BF16 into s_data[128][128] (4 warps x 2 rows/warp = 8 rows/iter; 16 lanes/row, 8 BF16/lane)
+    // and compute per-row escape count simultaneously via 16-lane half-warp butterfly reduction.
+    const int64_t slot = static_cast<int64_t>(flags >> kShift);
+    const uint16_t* src_base = direct
+        ? reinterpret_cast<const uint16_t*>((kind == 0 ? p.k : p.v) + static_cast<int64_t>(i - 127) * (kind == 0 ? p.k0 : p.v0) +
+                                            static_cast<int64_t>(head) * (kind == 0 ? p.k1 : p.v1))
+        : reinterpret_cast<const uint16_t*>(p.stage + (((slot * 2 + kind) * 128) * p.heads + head) * 128);
+    const int64_t src_row_stride = direct ? (kind == 0 ? p.k0 : p.v0) : (static_cast<int64_t>(p.heads) * 128);
+    const int sub = lane_t >> 4;    // 0 or 1 (2 rows per warp)
+    const int col8 = lane_t & 15;   // 0..15 (8 BF16 = 16 B per lane)
+
+    for (int row = warp * 2 + sub; row < 128; row += 8) {
+      const uint16_t* rptr = src_base + static_cast<int64_t>(row) * src_row_stride + col8 * 8;
+      uint4 raw;
+      if ((reinterpret_cast<uintptr_t>(rptr) & 15u) == 0u) {
+        raw = *reinterpret_cast<const uint4*>(rptr);
+      } else {
+        uint16_t tmp[8] = {rptr[0], rptr[1], rptr[2], rptr[3], rptr[4], rptr[5], rptr[6], rptr[7]};
+        raw = *reinterpret_cast<const uint4*>(tmp);
+      }
+      *reinterpret_cast<uint4*>(&s_data[row][col8 * 8]) = raw;
+      uint32_t e0, x0, e1, x1, e2, x2, e3, x3, e4, x4, e5, x5, e6, x6, e7, x7;
+      kv12_escape(raw.x & 0xFFFFu, e0, x0);
+      kv12_escape(raw.x >> 16,     e1, x1);
+      kv12_escape(raw.y & 0xFFFFu, e2, x2);
+      kv12_escape(raw.y >> 16,     e3, x3);
+      kv12_escape(raw.z & 0xFFFFu, e4, x4);
+      kv12_escape(raw.z >> 16,     e5, x5);
+      kv12_escape(raw.w & 0xFFFFu, e6, x6);
+      kv12_escape(raw.w >> 16,     e7, x7);
+      int c = static_cast<int>(x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7);
+#pragma unroll
+      for (int off = 8; off >= 1; off >>= 1) {
+        c += __shfl_xor_sync(0xffffffffu, c, off);
+      }
+      if (col8 == 0) {
+        s_row_cnt[row] = c;
+      }
+    }
+    __syncthreads();
+
+    // 4-warp exclusive prefix sum over s_row_cnt[0..127] -> s_row_off[0..128]
+    int rc = s_row_cnt[tid];
+    int rv = rc;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      int n = __shfl_up_sync(0xffffffffu, rv, off);
+      if (lane_t >= off) rv += n;
+    }
+    if (lane_t == 31) s_warp_tot[warp] = rv;
+    __syncthreads();
+
+    int wp = 0;
+    if (warp >= 1) wp += s_warp_tot[0];
+    if (warp >= 2) wp += s_warp_tot[1];
+    if (warp >= 3) wp += s_warp_tot[2];
+    s_row_off[tid] = wp + rv - rc;
+    if (tid == 127) {
+      s_row_off[128] = wp + rv;
+    }
+    __syncthreads();
+
+    const int total_count = s_row_off[128];
+    const bool spill = FORCE || (total_count > kCap);
+
+    if (spill) {
+      if (tid == 0) {
+        int s = static_cast<int>((page + lane_id) % p.overflow_slots);
+        int old = atomicCAS(&p.locks[s], 0, 1);
+        int probes = 1;
+        while (old != 0 && probes < p.overflow_slots) {
+          s = (s + 1) % p.overflow_slots;
+          old = atomicCAS(&p.locks[s], 0, 1);
+          ++probes;
+        }
+        __threadfence();
+        s_ov_slot = (old == 0) ? s : -1;
+      }
+      __syncthreads();
+      const int ov = s_ov_slot;
+      if (ov < 0) {
+        if (tid == 0) {
+          p.refs[(base >> 2) + lane_id] = 0;
+          atomicOr(&p.fail[page], 1);
+        }
+      } else {
+        uint4* dst_u4 = reinterpret_cast<uint4*>(p.overflow + static_cast<int64_t>(ov) * (128 * 128));
+        const uint4* src_u4 = reinterpret_cast<const uint4*>(&s_data[0][0]);
+#pragma unroll
+        for (int idx = tid; idx < (128 * 128) / 8; idx += 128) {
+          dst_u4[idx] = src_u4[idx];
+        }
+        if (tid == 0) {
+          p.refs[(base >> 2) + lane_id] = ov + 1;
+        }
+      }
+    } else {
+      int32_t* stream_esc = p.esc + (base >> 2) + lane_id * kCap;
+      const int64_t kind_base = static_cast<int64_t>(kind) * 128;
+      for (int row = warp * 2 + sub; row < 128; row += 8) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(&s_data[row][col8 * 8]);
+        const uint32_t v0 = raw.x & 0xFFFFu, v1 = raw.x >> 16;
+        const uint32_t v2 = raw.y & 0xFFFFu, v3 = raw.y >> 16;
+        const uint32_t v4 = raw.z & 0xFFFFu, v5 = raw.z >> 16;
+        const uint32_t v6 = raw.w & 0xFFFFu, v7 = raw.w >> 16;
+        uint32_t e0, x0, e1, x1, e2, x2, e3, x3, e4, x4, e5, x5, e6, x6, e7, x7;
+        kv12_escape(v0, e0, x0);
+        kv12_escape(v1, e1, x1);
+        kv12_escape(v2, e2, x2);
+        kv12_escape(v3, e3, x3);
+        kv12_escape(v4, e4, x4);
+        kv12_escape(v5, e5, x5);
+        kv12_escape(v6, e6, x6);
+        kv12_escape(v7, e7, x7);
+
+        const int64_t elem = ((kind_base + row) * p.heads + head) * 128 + col8 * 8;
+        const uint32_t sm_lo = kv12_sm(v0) | (kv12_sm(v1) << 8) | (kv12_sm(v2) << 16) | (kv12_sm(v3) << 24);
+        const uint32_t sm_hi = kv12_sm(v4) | (kv12_sm(v5) << 8) | (kv12_sm(v6) << 16) | (kv12_sm(v7) << 24);
+        *reinterpret_cast<uint2*>(p.sm + base + elem) = make_uint2(sm_lo, sm_hi);
+        const uint32_t ex4 = (e0 | (e1 << 4)) | ((e2 | (e3 << 4)) << 8) |
+                             ((e4 | (e5 << 4)) << 16) | ((e6 | (e7 << 4)) << 24);
+        *reinterpret_cast<uint32_t*>(p.ex + base + (elem >> 1)) = ex4;
+
+        const int row_cnt = s_row_cnt[row];
+        if (row_cnt > 0) {
+          const uint32_t half_mask = sub ? 0xffff0000u : 0x0000ffffu;
+          int lc8 = static_cast<int>(x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7);
+          int r_scan = lc8;
+#pragma unroll
+          for (int off = 1; off < 16; off <<= 1) {
+            int n = __shfl_up_sync(half_mask, r_scan, off, 16);
+            if (col8 >= off) r_scan += n;
+          }
+          int pos = s_row_off[row] + r_scan - lc8;
+          const int dim0 = col8 * 8;
+          if (x0) stream_esc[pos++] = (row << 23) | (dim0 << 16) | static_cast<int>(v0);
+          if (x1) stream_esc[pos++] = (row << 23) | ((dim0 + 1) << 16) | static_cast<int>(v1);
+          if (x2) stream_esc[pos++] = (row << 23) | ((dim0 + 2) << 16) | static_cast<int>(v2);
+          if (x3) stream_esc[pos++] = (row << 23) | ((dim0 + 3) << 16) | static_cast<int>(v3);
+          if (x4) stream_esc[pos++] = (row << 23) | ((dim0 + 4) << 16) | static_cast<int>(v4);
+          if (x5) stream_esc[pos++] = (row << 23) | ((dim0 + 5) << 16) | static_cast<int>(v5);
+          if (x6) stream_esc[pos++] = (row << 23) | ((dim0 + 6) << 16) | static_cast<int>(v6);
+          if (x7) stream_esc[pos++] = (row << 23) | ((dim0 + 7) << 16) | static_cast<int>(v7);
+        }
+      }
+      if (tid <= 128 / kChunk) {
+        int32_t* offs = p.off + (base >> 2) + lane_id * (128 / kChunk + 1);
+        offs[tid] = (tid == 0) ? 0 : s_row_off[tid * kChunk];
+      }
+      if (tid == 0) {
+        p.refs[(base >> 2) + lane_id] = 0;
+      }
+    }
+    if (m_idx + 1 < nmatch) {
+      __syncthreads();
+    }
+  }
+}
+
+void pack_cuda(const torch::Tensor& loc,
+               const torch::Tensor& k,
+               const torch::Tensor& v,
+               const torch::Tensor& sm,
+               const torch::Tensor& ex,
+               const torch::Tensor& esc,
+               const torch::Tensor& off,
+               const torch::Tensor& refs,
+               const torch::Tensor& flags,
+               const torch::Tensor& stage,
+               const torch::Tensor& overflow,
+               const torch::Tensor& locks,
+               const torch::Tensor& fail,
+               int64_t npages,
+               int64_t heads,
+               int64_t stride,
+               int64_t live,
+               bool promote,
+               bool force_overflow) {
+  c10::cuda::CUDAGuard guard(loc.device());
+  const int n_rows = static_cast<int>(loc.numel());
+  if (n_rows == 0) return;
+
+  PackParams p{};
+  p.loc = loc.data_ptr();
+  p.k = k.data_ptr<int16_t>();
+  p.v = v.data_ptr<int16_t>();
+  p.sm = sm.data_ptr<uint8_t>();
+  p.ex = ex.data_ptr<uint8_t>();
+  p.esc = esc.data_ptr<int32_t>();
+  p.off = off.data_ptr<int32_t>();
+  p.refs = refs.data_ptr<int32_t>();
+  p.flags = flags.data_ptr<int32_t>();
+  p.stage = stage.data_ptr<int16_t>();
+  p.overflow = overflow.data_ptr<int16_t>();
+  p.locks = locks.data_ptr<int32_t>();
+  p.fail = fail.data_ptr<int32_t>();
+  p.n_rows = n_rows;
+  p.npages = static_cast<int>(npages);
+  p.heads = static_cast<int>(heads);
+  p.stride = stride;
+  p.k0 = k.stride(0);
+  p.k1 = k.dim() > 1 ? k.stride(1) : 0;
+  p.v0 = v.stride(0);
+  p.v1 = v.dim() > 1 ? v.stride(1) : 0;
+  p.overflow_slots = static_cast<int>(overflow.size(0));
+  p.live = static_cast<int>(live);
+
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(loc.device().index()).stream();
+  const int gx = promote ? n_rows : ((n_rows + 127) / 128);
+  dim3 grid(static_cast<unsigned int>(gx), static_cast<unsigned int>(heads), 2u);
+  dim3 block(128u);
+
+  const bool is_i64 = (loc.scalar_type() == torch::kInt64);
+#define LAUNCH_PACK(LT, PR, FO) \
+  k_kv12s_pack_sm120<LT, PR, FO><<<grid, block, 0, stream>>>(p)
+  if (is_i64) {
+    if (promote) {
+      if (force_overflow) LAUNCH_PACK(int64_t, true, true);
+      else                LAUNCH_PACK(int64_t, true, false);
+    } else {
+      if (force_overflow) LAUNCH_PACK(int64_t, false, true);
+      else                LAUNCH_PACK(int64_t, false, false);
+    }
+  } else {
+    if (promote) {
+      if (force_overflow) LAUNCH_PACK(int32_t, true, true);
+      else                LAUNCH_PACK(int32_t, true, false);
+    } else {
+      if (force_overflow) LAUNCH_PACK(int32_t, false, true);
+      else                LAUNCH_PACK(int32_t, false, false);
+    }
+  }
+#undef LAUNCH_PACK
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace kv12s_sm120
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("partials_cuda", &kv12s_sm120::partials_cuda, "SM120 CUDA split-KV 12-bit packed attention partials");
+  m.def("pack_cuda", &kv12s_sm120::pack_cuda, "SM120 CUDA 12-bit KV page packer (bit-exact with Triton _pack)");
   m.def("kernel_info", &kv12s_sm120::kernel_info, "Query compiled SM120 CUDA kernel registers/spills/smem/occupancy");
 }

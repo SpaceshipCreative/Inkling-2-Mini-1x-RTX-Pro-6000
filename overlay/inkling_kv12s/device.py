@@ -13,6 +13,25 @@ from .storage import (CAP, CHUNK, DIM, EVENT_WORDS, EXP_LO, PACK_BATCH, PAGE, La
 # Test only: send every sealed page-head through the overflow arena, to exercise
 # side-slot exhaustion on real traffic (INKLING_KV12S_FORCE_OVERFLOW=1).
 FORCE_OVERFLOW = os.environ.get("INKLING_KV12S_FORCE_OVERFLOW", "0").strip().lower() in ("1", "true", "yes", "on")
+USE_CUDA_PACK = os.environ.get("INKLING_KV12S_CUDA_PACK", "1").strip().lower() not in ("", "0", "off", "false", "no")
+_CUDA_PACK_EXT = {}
+
+
+def _cuda_pack_ext(device):
+    if not USE_CUDA_PACK:
+        return None
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _CUDA_PACK_EXT.get(idx)
+    if cached is not None:
+        return cached if cached is not False else None
+    if torch.cuda.get_device_capability(idx)[0] != 12:
+        _CUDA_PACK_EXT[idx] = False
+        return None
+    from . import build
+
+    ext = build.load(cache_dir=os.environ.get("INKLING_KV12S_CACHE") or None)
+    _CUDA_PACK_EXT[idx] = ext
+    return ext
 
 # DeviceLayer.events word offsets (storage.EVENT_*), for the kernels.
 EVENT_FALLBACK = tl.constexpr(storage.EVENT_FALLBACK)
@@ -488,6 +507,16 @@ class DeviceLayer(Layer):
         self._launch_publish(loc, k, v, tentative=tentative, promote=False)
 
     def _launch_pack(self, loc, k, v, *, promote):
+        ext = _cuda_pack_ext(self.device) if (PAGE == 128 and DIM == 128 and CHUNK == 32 and CAP == 64 and EXP_LO == 116) else None
+        if ext is not None:
+            sm, ex, esc, off, refs, flags = self.planes
+            ext.pack_cuda(
+                loc, k, v, sm, ex, esc, off, refs, flags,
+                self.stage, self.overflow, self.overflow_locks, self.fail,
+                self.pages, self.heads, self.page_stride, self.live,
+                bool(promote), bool(self.force_overflow),
+            )
+            return
         _pack[(loc.numel(), self.heads, 2)](
             loc, k, v, *self.planes, self.stage, self.overflow, self.overflow_locks, self.fail,
             loc.numel(), self.pages, PAGE, self.heads, DIM, self.page_stride,
