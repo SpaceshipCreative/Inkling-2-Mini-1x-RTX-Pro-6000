@@ -191,13 +191,19 @@ __global__ void __launch_bounds__(160, 8) fast_swiglu_quant_1152(
     }
     se6 += __shfl_xor_sync(0xffffffffu, se6, 1);
     se4 += __shfl_xor_sync(0xffffffffu, se4, 1);
+    bool const choose4 = se4 < se6;
     if (active) {
-      bool choose4 = se4 < se6;
       *reinterpret_cast<uint32_t*>(values + int64_t(row) * (N / 2) + blk * 8 + half * 4) = choose4 ? p4 : p6;
-      if (half == 0) {
-        x_scales[scale_base(s_offsets, expert, kScaleK) + scale_offset(row - s_offsets[expert], blk, kScaleK)] =
-            choose4 ? bits4 : bits6;
-      }
+    }
+    // Pack 4 consecutive scale bytes (blk % 4 == 0..3 -> even lanes 0,2,4,6 within the same warp) into 1 aligned u32 store.
+    uint32_t const my_sb = (active && half == 0) ? static_cast<uint32_t>(choose4 ? bits4 : bits6) : 0u;
+    uint32_t const sb1 = __shfl_down_sync(0xffffffffu, my_sb, 2);
+    uint32_t const sb2 = __shfl_down_sync(0xffffffffu, my_sb, 4);
+    uint32_t const sb3 = __shfl_down_sync(0xffffffffu, my_sb, 6);
+    if (active && half == 0 && (blk & 3) == 0) {
+      *reinterpret_cast<uint32_t*>(x_scales + scale_base(s_offsets, expert, kScaleK) +
+                                   scale_offset(row - s_offsets[expert], blk, kScaleK)) =
+          my_sb | (sb1 << 8) | (sb2 << 16) | (sb3 << 24);
     }
     if (tid == 0) amax_out[row] = amax;
     if (row == s_offsets[expert + 1] - 1) {
@@ -281,13 +287,18 @@ __global__ void __launch_bounds__(160, 8) fast_quant_known_amax_1152(
     }
     se6 += __shfl_xor_sync(0xffffffffu, se6, 1);
     se4 += __shfl_xor_sync(0xffffffffu, se4, 1);
+    bool const choose4 = se4 < se6;
     if (active) {
-      bool const choose4 = se4 < se6;
       *reinterpret_cast<uint32_t*>(values + int64_t(row) * (N / 2) + blk * 8 + half * 4) = choose4 ? p4 : p6;
-      if (half == 0) {
-        x_scales[scale_base(s_offsets, expert, kScaleK) + scale_offset(row - s_offsets[expert], blk, kScaleK)] =
-            choose4 ? bits4 : bits6;
-      }
+    }
+    uint32_t const my_sb = (active && half == 0) ? static_cast<uint32_t>(choose4 ? bits4 : bits6) : 0u;
+    uint32_t const sb1 = __shfl_down_sync(0xffffffffu, my_sb, 2);
+    uint32_t const sb2 = __shfl_down_sync(0xffffffffu, my_sb, 4);
+    uint32_t const sb3 = __shfl_down_sync(0xffffffffu, my_sb, 6);
+    if (active && half == 0 && (blk & 3) == 0) {
+      *reinterpret_cast<uint32_t*>(x_scales + scale_base(s_offsets, expert, kScaleK) +
+                                   scale_offset(row - s_offsets[expert], blk, kScaleK)) =
+          my_sb | (sb1 << 8) | (sb2 << 16) | (sb3 << 24);
     }
     if (row == s_offsets[expert + 1] - 1) {
       int const count = s_offsets[expert + 1] - s_offsets[expert];

@@ -391,15 +391,16 @@ __global__ void unpack_kv12s_kv_mxk_mxv(const inkling_attn::PackedKVView pv,
   const int ref_k = (flag == 1) ? pv.overflow_ref[start / sizeof(int) + h * 2] : 0;
   const int ref_v = (flag == 1) ? pv.overflow_ref[start / sizeof(int) + h * 2 + 1] : 0;
 
-  __shared__ __align__(16) __nv_bfloat16 s_bf[32][kD];
-  __shared__ __align__(16) uint32_t s_out[kD][8];
+  constexpr int kSbfStride = kD + 8;  // 136 BF16 = 272 B -> 0 SMEM bank conflicts on uint4 writes & uint2 reads
+  __shared__ __align__(16) __nv_bfloat16 s_bf[32][kSbfStride];
+  __shared__ __align__(16) uint32_t s_out[kD][9];  // stride 9 uint32s -> eliminates 8-way SMEM bank conflicts
 
   const int tid = threadIdx.x;
   const int dim = (tid & 15) * 8;
   const int r_base = tid >> 4;
   const int d = tid;
 
-  // Pass 1: unpack K -> SMEM -> MXFP8 K + k_sf
+  // Pass 1: unpack K -> SMEM -> MXFP8 K + k_sf (4 warps process 4 rows in parallel, 1 uint32 k_fp8 + 1 uint32 k_sf!)
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int r = r_base + i * 8;
@@ -409,26 +410,44 @@ __global__ void unpack_kv12s_kv_mxk_mxv(const inkling_attn::PackedKVView pv,
   }
   __syncthreads();
 
-  const int blk = tid >> 5;
+  const int warp = tid >> 5;
   const int lane = tid & 31;
-  const float mu = k_mean != nullptr ? k_mean[static_cast<long long>(h) * kD + d] : 0.f;
+  const int sub_lane = lane & 7;  // 8 lanes * 4 elems = 32-elem MXFP8 block
+  const int d4 = lane * 4;
+  float mu0 = 0.f, mu1 = 0.f, mu2 = 0.f, mu3 = 0.f;
+  if (k_mean != nullptr) {
+    const float4 m4 = __ldg(reinterpret_cast<const float4*>(k_mean + static_cast<long long>(h) * kD + d4));
+    mu0 = m4.x; mu1 = m4.y; mu2 = m4.z; mu3 = m4.w;
+  }
   const int valid_rows = min(32, end - row0);
-  for (int r = 0; r < valid_rows; ++r) {
+  for (int r = warp; r < valid_rows; r += 4) {
     const int slot = row0 + r;
-    const float val = __bfloat162float(s_bf[r][d]) - mu;
-    float amax = fabsf(val);
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const uint2 raw = *reinterpret_cast<const uint2*>(&s_bf[r][d4]);
+    const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&raw);
+    const float v0 = __bfloat162float(bh[0]) - mu0;
+    const float v1 = __bfloat162float(bh[1]) - mu1;
+    const float v2 = __bfloat162float(bh[2]) - mu2;
+    const float v3 = __bfloat162float(bh[3]) - mu3;
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    // 8-lane sub-warp max reduction (32 elements per MXFP8 block)
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
     float inv_s;
     const uint8_t sf = amax_to_ue8m0(amax, inv_s);
-    const uint16_t p = pack_e4m3x2(val * inv_s, 0.f);
+    const uint32_t packed4 = pack_e4m3x4(v0 * inv_s, v1 * inv_s, v2 * inv_s, v3 * inv_s);
     const long long out_row = (static_cast<long long>(dst_page) * 128 + slot) * pv.kv_heads + h;
-    k_fp8[out_row * kD + d] = static_cast<uint8_t>(p & 0xffu);
+    *reinterpret_cast<uint32_t*>(k_fp8 + out_row * kD + d4) = packed4;
+    // Pack all 4 block scale bytes of this row into 1 aligned 32-bit store (4x fewer k_sf transactions)
+    const uint32_t sf_u = static_cast<uint32_t>(sf);
+    const uint32_t sf1 = __shfl_sync(0xffffffffu, sf_u, 8);
+    const uint32_t sf2 = __shfl_sync(0xffffffffu, sf_u, 16);
+    const uint32_t sf3 = __shfl_sync(0xffffffffu, sf_u, 24);
     if (lane == 0) {
       const int b64 = slot >> 6;
       const int r64 = slot & 63;
-      const long long sf_idx = (((static_cast<long long>(dst_page) * 2 + b64) * pv.kv_heads + h) * 64 + r64) * 4 + blk;
-      k_sf[sf_idx] = sf;
+      const long long sf_idx = (((static_cast<long long>(dst_page) * 2 + b64) * pv.kv_heads + h) * 64 + r64) * 4;
+      *reinterpret_cast<uint32_t*>(k_sf + sf_idx) = sf_u | (sf1 << 8) | (sf2 << 16) | (sf3 << 24);
     }
   }
   __syncthreads();
@@ -467,10 +486,12 @@ __global__ void unpack_kv12s_kv_mxk_mxv(const inkling_attn::PackedKVView pv,
   }
   __syncthreads();
 
-  const uint4* s_u4 = reinterpret_cast<const uint4*>(s_out);
   uint4* g_u4 = reinterpret_cast<uint4*>(v_fp8 + base_sf_idx * 32);
-  g_u4[d] = s_u4[d];
-  g_u4[d + kD] = s_u4[d + kD];
+  const int r0_o = tid >> 1;
+  const int h0_o = (tid & 1) * 4;
+  g_u4[tid] = make_uint4(s_out[r0_o][h0_o], s_out[r0_o][h0_o + 1], s_out[r0_o][h0_o + 2], s_out[r0_o][h0_o + 3]);
+  const int r1_o = (tid + kD) >> 1;
+  g_u4[tid + kD] = make_uint4(s_out[r1_o][h0_o], s_out[r1_o][h0_o + 1], s_out[r1_o][h0_o + 2], s_out[r1_o][h0_o + 3]);
 }
 
 // Fast strided batch-wide K channel mean directly from kv12s (for direct kv12s + MXFP8_QK smoothing).
