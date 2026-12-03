@@ -46,7 +46,7 @@ R_WIDTH = 128  # the prologue's rel extent must be a multiple of 128
 
 BYPASS_BIAS = ContextVar("inkling_vattn_bypass_bias", default=False)
 
-STATS = {"verify_inkernel": 0, "passthrough": 0, "eye_in_capture": 0}
+STATS = {"verify_inkernel": 0, "combine_cuda": 0, "passthrough": 0, "eye_in_capture": 0}
 # Prologue r-markers awaiting their attention call: data_ptr -> (weakref to the rel tensor, proj). Several may be
 # pending at once (A prologue, B prologue, A attention); each is consumed by its own attention call.
 _PENDING = {}
@@ -187,6 +187,21 @@ def make_partials(orig):
     return rel_bias_partials
 
 
+def make_combine_gate_sink(orig):
+    from . import ops
+
+    def combine_gate_sink(o_partial, m_partial, l_partial, *, gate, sinks):
+        res = ops.combine_gate_sink_cuda(o_partial, m_partial, l_partial, gate=gate, sinks=sinks)
+        if res is not None:
+            STATS["combine_cuda"] += 1
+            return res
+        return orig(o_partial, m_partial, l_partial, gate=gate, sinks=sinks)
+
+    combine_gate_sink.__wrapped__ = orig
+    combine_gate_sink._inkling_vattn = True
+    return combine_gate_sink
+
+
 def patch_model(module, levers, max_tokens, bias_min_tokens):
     if getattr(module, "VERIFY_REL_BIAS_MAX_TOKENS", None) != 32:
         raise RuntimeError("inkling_vattn: VERIFY_REL_BIAS_MAX_TOKENS is not the stock 32")
@@ -194,18 +209,22 @@ def patch_model(module, levers, max_tokens, bias_min_tokens):
         module.VERIFY_REL_BIAS_MAX_TOKENS = max_tokens
     if "bias" in levers:
         orig = module.attention_prologue
-        if getattr(orig, "_inkling_vattn", False):
-            return
-        _check_params(orig, PROLOGUE_PARAMS, "attention_prologue")
-        module.attention_prologue = make_prologue(orig, bias_min_tokens, module.VERIFY_REL_BIAS_MAX_TOKENS)
+        if not getattr(orig, "_inkling_vattn", False):
+            _check_params(orig, PROLOGUE_PARAMS, "attention_prologue")
+            module.attention_prologue = make_prologue(orig, bias_min_tokens, module.VERIFY_REL_BIAS_MAX_TOKENS)
+    orig_comb = getattr(module, "combine_gate_sink", None)
+    if orig_comb is not None and not getattr(orig_comb, "_inkling_vattn", False):
+        module.combine_gate_sink = make_combine_gate_sink(orig_comb)
 
 
 def patch_ops(module):
     orig = module.rel_bias_partials
-    if getattr(orig, "_inkling_vattn", False):
-        return
-    _check_params(orig, PARTIALS_PARAMS, "rel_bias_partials")
-    module.rel_bias_partials = make_partials(orig)
+    if not getattr(orig, "_inkling_vattn", False):
+        _check_params(orig, PARTIALS_PARAMS, "rel_bias_partials")
+        module.rel_bias_partials = make_partials(orig)
+    orig_comb = getattr(module, "combine_gate_sink", None)
+    if orig_comb is not None and not getattr(orig_comb, "_inkling_vattn", False):
+        module.combine_gate_sink = make_combine_gate_sink(orig_comb)
 
 
 def register(levers, max_tokens, bias_min_tokens):
@@ -221,6 +240,5 @@ def register(levers, max_tokens, bias_min_tokens):
         if os.environ.get("INKLING_VATTN_VERBOSE"):
             _log(f"patched {MODEL_MODULE}")
 
-    if "bias" in levers:
-        _hook.when_imported(OPS_MODULE, ops_cb)
+    _hook.when_imported(OPS_MODULE, ops_cb)
     _hook.when_imported(MODEL_MODULE, model_cb)
