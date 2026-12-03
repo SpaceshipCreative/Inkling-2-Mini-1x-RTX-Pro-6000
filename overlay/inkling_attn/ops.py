@@ -63,7 +63,7 @@ def _mx_scratch(device, num_pages, page_size, hkv, need_k):
     key = (idx, page_size, hkv)
     entry = _MX_BUF.get(key)
     if entry is not None and entry["pages"] >= num_pages and (not need_k or entry["k_fp8"] is not None):
-        return entry["v_fp8"], entry["v_sf"], entry["k_fp8"], entry["k_sf"], entry["k_mean"]
+        return entry["v_fp8"], entry["v_sf"], entry["k_fp8"], entry["k_sf"], entry["k_mean"], entry["k_mean_ws"]
     if torch.cuda.is_current_stream_capturing():
         return None
     pages = max(num_pages, entry["pages"] if entry is not None else 0)
@@ -73,10 +73,12 @@ def _mx_scratch(device, num_pages, page_size, hkv, need_k):
     k_fp8 = torch.empty((pages, page_size, hkv, HEAD_DIM), dtype=torch.uint8, device=device) if need_k else None
     k_sf = torch.ones((pages, page_size // 64, hkv, 64, 4), dtype=torch.uint8, device=device) if need_k else None
     k_mean = torch.zeros((hkv, HEAD_DIM), dtype=torch.float32, device=device) if need_k else None
+    k_mean_ws = torch.empty((16, hkv, HEAD_DIM + 1), dtype=torch.float32, device=device) if need_k else None
     _MX_BUF[key] = {
-        "pages": pages, "v_fp8": v_fp8, "v_sf": v_sf, "k_fp8": k_fp8, "k_sf": k_sf, "k_mean": k_mean,
+        "pages": pages, "v_fp8": v_fp8, "v_sf": v_sf, "k_fp8": k_fp8, "k_sf": k_sf,
+        "k_mean": k_mean, "k_mean_ws": k_mean_ws,
     }
-    return v_fp8, v_sf, k_fp8, k_sf, k_mean
+    return v_fp8, v_sf, k_fp8, k_sf, k_mean, k_mean_ws
 
 
 def use_direct_kv12s_mx(q_tokens):
@@ -123,12 +125,13 @@ def prefill_attention(q, k_cache, v_cache, page_table, cu_seqlens_q, seqused_k, 
             q.device, int(k_cache.size(0)), int(k_cache.size(1)), int(k_cache.size(2)), MXFP8_QK
         )
         if scratch is not None:
-            v_fp8, v_sf, k_fp8, k_sf, k_mean = scratch
+            v_fp8, v_sf, k_fp8, k_sf, k_mean, k_mean_ws = scratch
             ext.fwd_mx(
                 q, k_cache, v_cache, page_table, cu_seqlens_q, seqused_k, r, proj, out, lse, float(softmax_scale),
                 projp, v_fp8, v_sf, k_fp8=k_fp8, k_sf=k_sf,
                 k_mean=(k_mean if (MXFP8_QK and MXFP8_QK_SMOOTH) else None),
                 gate=gate, sinks=sinks, y=y, zero_tail=bool(zero_tail), projp_ready=projp_ready,
+                k_mean_ws=(k_mean_ws if (MXFP8_QK and MXFP8_QK_SMOOTH) else None),
             )
             return (out, lse) if y is None else (y, lse)
     ext.fwd(q, k_cache, v_cache, page_table, cu_seqlens_q, seqused_k, r, proj, out, lse, float(softmax_scale), wl,
@@ -152,7 +155,7 @@ def prefill_attention_mx_packed(q, layer, ids, ends, num_dst, k_bf16, local_page
     scratch = _mx_scratch(q.device, int(num_dst), 128, int(layer.heads), use_qk)
     if scratch is None:
         return None
-    v_fp8, v_sf, k_fp8, k_sf, k_mean = scratch
+    v_fp8, v_sf, k_fp8, k_sf, k_mean, k_mean_ws = scratch
     t, heads, _ = q.shape
     if out is None:
         out = torch.empty((t, heads, HEAD_DIM), dtype=torch.float32, device=q.device)
@@ -171,6 +174,7 @@ def prefill_attention_mx_packed(q, layer, ids, ends, num_dst, k_bf16, local_page
         k_sf=k_sf if use_qk else None,
         k_mean=k_mean if use_smooth else None,
         gate=gate, sinks=sinks, y=y, zero_tail=bool(zero_tail), projp_ready=projp_ready,
+        k_mean_ws=k_mean_ws if use_smooth else None,
     )
     return (out, lse) if y is None else (y, lse)
 
