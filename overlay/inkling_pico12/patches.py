@@ -105,6 +105,9 @@ def method_class(base):
             and ops.weight_current(layer.weight, pack)
         ):
             return ops.linear(x, pack, x.dtype)
+        if pack is not None and ops.is_dropped(layer.weight) and ops.weight_current(layer.weight, pack):
+            w_mat = ops.materialize(pack)
+            return torch.nn.functional.linear(x, w_mat, bias)
         return base_apply(self, layer, x, bias)
 
     ns = {"apply": apply, "_pico12_class": True, "__module__": __name__}
@@ -121,6 +124,12 @@ def method_class(base):
                 and ops.weight_current(layer.weight, pack)
             ):
                 ops.gemv(ops.as_rows(x, pack.k), pack, output)
+                return output
+            if pack is not None and ops.is_dropped(layer.weight) and ops.weight_current(layer.weight, pack):
+                w_mat = ops.materialize(pack)
+                torch.matmul(x, w_mat.t(), out=output)
+                if bias is not None:
+                    output.add_(bias)
                 return output
             return base_apply_into(self, layer, x, output, bias=bias)
 
@@ -183,13 +192,37 @@ def make_lm_head(stock_fn, stock_applies):
         return pack
 
     def sm12x_fp32_lm_head_applies(x, weight, out):
+        if isinstance(weight, torch.Tensor) and ops.is_dropped(weight) and weight.data_ptr() in HEADS:
+            return True
         return stock_applies(x, weight, out) or pack_for(x, weight, out) is not None
 
     def sm12x_fp32_lm_head(x, weight, out):
         pack = pack_for(x, weight, out)
-        if pack is None:
-            return stock_fn(x, weight, out)
-        return ops.linear(x, pack, torch.float32, out=out)
+        if pack is not None:
+            return ops.linear(x, pack, torch.float32, out=out)
+        if isinstance(weight, torch.Tensor) and ops.is_dropped(weight):
+            p = HEADS.get(weight.data_ptr())
+            if p is not None and ops.x_ok(x, p.k):
+                lead = x.shape[:-1]
+                x2 = ops.as_rows(x, p.k)
+                m = x2.shape[0]
+                res = out if out is not None else torch.empty((m, p.n), dtype=torch.float32, device=x.device)
+                wp = sys.modules.get("inkling_wide.patches")
+                wo = sys.modules.get("inkling_wide.ops")
+                w_entry = wp.HEADS.get(weight.data_ptr()) if wp is not None else None
+                if w_entry is not None and wo is not None and wo.EXT is not None:
+                    for r0 in range(0, m, wo.MAX_ROWS):
+                        r1 = min(m, r0 + wo.MAX_ROWS)
+                        if r1 - r0 <= ops.MAX_ROWS:
+                            ops.gemv(x2[r0:r1], p, res[r0:r1])
+                        else:
+                            wo.gemm(x2[r0:r1], w_entry, res[r0:r1], r1 - r0)
+                else:
+                    for r0 in range(0, m, ops.MAX_ROWS):
+                        r1 = min(m, r0 + ops.MAX_ROWS)
+                        ops.gemv(x2[r0:r1], p, res[r0:r1])
+                return res if out is not None else res.view(*lead, p.n)
+        return stock_fn(x, weight, out)
 
     sm12x_fp32_lm_head.__wrapped__ = stock_fn
     sm12x_fp32_lm_head_applies.__wrapped__ = stock_applies
@@ -436,6 +469,103 @@ def make_project_through_lm_head(inner):
     project_through_lm_head.__wrapped__ = inner
     project_through_lm_head._pico12 = True
     return project_through_lm_head
+
+
+def drop_duplicate_raw_weights(model):
+    """Free duplicate raw BF16 storage of weights already losslessly coded into bf16x by pico12 + wide.
+
+    Safe to call right before KV pool allocation (after target + draft weights and overlays finish loading).
+    """
+    wp = sys.modules.get("inkling_wide.patches")
+    wo = sys.modules.get("inkling_wide.ops")
+    wide_heads = wp.HEADS if wp is not None else None
+    freed = 0
+    n_dense = 0
+    dropped_head = False
+
+    attn_cls = getattr(sys.modules.get(ATTN), "Inkling2Attention", None)
+    if attn_cls is not None:
+        for _, mod in model.named_modules():
+            if not isinstance(mod, attn_cls):
+                continue
+            for sub in (mod.qkvr, mod.wo_ud):
+                pack = sub.__dict__.get("_pico12")
+                if pack is None or ops.is_dropped(sub.weight):
+                    continue
+                w_entry = sub.__dict__.get("_wide")
+                if w_entry is not None and wo is not None and w_entry.fmt != wo.BF16X:
+                    continue
+                freed += ops.drop_raw_weight(sub.weight, pack, wide_entry=w_entry)
+                if sub is mod.qkvr:
+                    mxp = mod.__dict__.get("_inkling_mx8_qkvr")
+                    if mxp is not None:
+                        mxp["ptr"] = sub.weight.data_ptr()
+                        mxp["ver"] = sub.weight._version
+                elif sub is mod.wo_ud:
+                    mxp = sub.__dict__.get("_inkling_mx8_oproj")
+                    if mxp is not None:
+                        mxp["ptr"] = sub.weight.data_ptr()
+                        mxp["ver"] = sub.weight._version
+                n_dense += 1
+
+    llm = getattr(model, "llm", None)
+    lm_head = getattr(llm, "lm_head", None)
+    w_head = getattr(lm_head, "weight", None)
+    embed = getattr(llm, "embed_tokens", None) or getattr(llm, "embed", None)
+    w_emb = getattr(embed, "weight", None)
+    if (
+        isinstance(w_head, torch.Tensor)
+        and not ops.is_dropped(w_head)
+        and (not isinstance(w_emb, torch.Tensor) or w_head.data_ptr() != w_emb.data_ptr())
+    ):
+        old_ptr = w_head.data_ptr()
+        pack = HEADS.get(old_ptr)
+        w_entry = wide_heads.get(old_ptr) if wide_heads is not None else None
+        if pack is not None and (w_entry is None or wo is None or w_entry.fmt == wo.BF16X):
+            freed += ops.drop_raw_weight(
+                lm_head.weight, pack, heads_dict=HEADS, wide_entry=w_entry, wide_heads=wide_heads
+            )
+            dropped_head = True
+
+    if freed > 0:
+        # Pre-allocate the single shared 1-layer decode scratch buffer (max dense matrix, ~40 MB) outside graph capture.
+        if n_dense > 0 and attn_cls is not None:
+            max_pack = None
+            for _, mod in model.named_modules():
+                if isinstance(mod, attn_cls):
+                    for sub in (mod.qkvr, mod.wo_ud):
+                        p = sub.__dict__.get("_pico12")
+                        if p is not None and (max_pack is None or p.n * p.k > max_pack.n * max_pack.k):
+                            max_pack = p
+            if max_pack is not None:
+                ops.materialize(max_pack)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        scratch_b = sum(b.numel() * b.element_size() for b in ops._DECODE_SCRATCH.values())
+        _log(
+            f"drop_dup_weights: freed {_mb(freed)} raw BF16 ({n_dense} dense"
+            f"{' + lm_head' if dropped_head else ''}), shared decode scratch {_mb(scratch_b)}, "
+            f"net reclaimed {_mb(max(0, freed - scratch_b))}"
+        )
+
+
+def patch_runner(mod):
+    cls = getattr(mod, "ModelRunner", None)
+    if cls is None:
+        return
+    orig = getattr(cls, "alloc_memory_pool", None)
+    if orig is None or getattr(orig, "_pico12_drop_raw", False):
+        return
+
+    @functools.wraps(orig)
+    def alloc_memory_pool(self, *args, **kwargs):
+        if not getattr(self, "is_draft_worker", False) and getattr(self, "model", None) is not None:
+            _guarded(drop_duplicate_raw_weights)(self.model)
+        return orig(self, *args, **kwargs)
+
+    alloc_memory_pool._pico12_drop_raw = True
+    cls.alloc_memory_pool = alloc_memory_pool
+    STATE["patched"].append("ModelRunner.alloc_memory_pool (drop_raw)")
 
 
 def patch_mtp(mod):

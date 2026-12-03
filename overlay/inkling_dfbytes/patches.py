@@ -74,7 +74,18 @@ def build_hot(model, lm_head):
     if len(ids) < max(1024, top_k):
         raise DfbytesFatal(f"inkling_dfbytes: only {len(ids)} usable hot ids in {STATE['hot_file']}")
     ids64 = torch.tensor(ids, dtype=torch.int64, device=weight.device)
-    rows = weight.index_select(0, ids64)
+    if weight.stride() == (0, 0):
+        import sys
+        pp = sys.modules.get("inkling_pico12.patches")
+        po = sys.modules.get("inkling_pico12.ops")
+        p_head = pp.HEADS.get(weight.data_ptr()) if pp is not None else None
+        if p_head is None or po is None:
+            raise DfbytesFatal("inkling_dfbytes: dropped lm_head weight has no pico12 pack")
+        w_tmp = po.decode_temp(p_head)
+        rows = w_tmp.index_select(0, ids64)
+        del w_tmp
+    else:
+        rows = weight.index_select(0, ids64)
     if "hot16" in STATE["opts"]:
         pack = quant.bf16_pack(rows.contiguous())
     else:

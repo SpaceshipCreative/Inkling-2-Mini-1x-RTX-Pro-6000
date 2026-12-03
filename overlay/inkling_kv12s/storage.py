@@ -23,6 +23,25 @@ STAGE_SHIFT = 8
 STAGE_MASK = (1 << STAGE_SHIFT) - 1
 
 
+# Global KV packed format:
+#   kv12s  (mode=0): lossless 12-bit exponent-window + escape stream (24,864 B/tok across 8 visits)
+#   kv8m   (mode=1): per-32 UE8M0 MXFP8 K & V, zero overflow (16,904 B/tok, 1.47x vs kv12s / 1.94x vs BF16)
+#   kv8k4v (mode=2): K = per-32 UE8M0 MXFP8, V = per-32 asymmetric uint4 + (bf16 scale, bf16 min)
+#                    (13,576 B/tok, 1.83x vs kv12s / 2.41x vs BF16)
+_FMT_MAP = {"kv12s": 0, "12": 0, "kv8m": 1, "mxfp8": 1, "fp8": 1, "kv8k4v": 2, "k8v4": 2}
+KV_FORMAT = os.environ.get("INKLING_KV12S_FORMAT", "kv12s").strip().lower() or "kv12s"
+if KV_FORMAT not in _FMT_MAP:
+    raise ValueError(f"inkling_kv12s: unknown INKLING_KV12S_FORMAT={KV_FORMAT!r} (expected kv12s | kv8m | kv8k4v)")
+KV_MODE = _FMT_MAP[KV_FORMAT]
+
+
+def overflow_heads_default():
+    """Default overflow arena slots: 2048 for kv12s, 1 (dummy) for kv8m/kv8k4v which never overflow."""
+    if KV_MODE > 0:
+        return side_count("INKLING_KV12S_OVERFLOW_HEADS", "1", 1)
+    return side_count("INKLING_KV12S_OVERFLOW_HEADS", "2048", 1)
+
+
 class CapacityError(RuntimeError):
     """The eager store cannot retain the requested exact values."""
 
@@ -30,10 +49,15 @@ class CapacityError(RuntimeError):
 @dataclass(frozen=True)
 class Layout:
     heads: int
+    mode: int = KV_MODE
 
     @property
     def shapes(self):
         h = self.heads
+        if self.mode == 1:  # kv8m: FP8 E4M3 data + UE8M0 per-32 scales, 16-byte aligned planes[2..5]
+            return ((2, PAGE, h, DIM), (2, PAGE, h, DIM // 32), (1,), (1,), (h, 2), (1,))
+        if self.mode == 2:  # kv8k4v: K FP8 (128) + V uint4 (64) = 192 B/row; K UE8M0 (4) + V bf16 scale/min (16) = 20 B/row
+            return ((PAGE, h, DIM + DIM // 2), (PAGE, h, (DIM // 32) + (DIM // 32) * 4), (1,), (1,), (h, 2), (1,))
         return ((2, PAGE, h, DIM), (2, PAGE, h, DIM // 2), (h, 2, CAP),
                 (h, 2, PAGE // CHUNK + 1), (h, 2), (1,))
 
@@ -53,7 +77,8 @@ class Layout:
 
 # Dedicated slots (beyond the live staging slots) for full pages whose page-heads
 # found the overflow arena exhausted: such a page stays raw instead of being sealed.
-FALLBACK_PAGES = side_count("INKLING_KV12S_FALLBACK_PAGES", "64", 0)
+# Quantized formats (kv8m/kv8k4v) never overflow, so default to 0 fallback pages.
+FALLBACK_PAGES = side_count("INKLING_KV12S_FALLBACK_PAGES", "0" if KV_MODE > 0 else "64", 0)
 
 # Per-lane event counters of a device lane: pages kept raw in a fallback slot, pages
 # kept raw in a live staging slot (both side pools exhausted), and row losses

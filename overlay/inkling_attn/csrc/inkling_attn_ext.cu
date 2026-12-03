@@ -29,18 +29,69 @@ using inkling_attn::Params;
 bool aligned(const void* p, size_t n) { return reinterpret_cast<uintptr_t>(p) % n == 0; }
 
 inkling_attn::PackedKVView parse_packed_kv(const std::vector<torch::Tensor>& planes, const torch::Device& dev) {
+  if (planes.size() == 2) {
+    // Direct page-major MXFP8 SWA (kv_mode = 3): [fp8 (pages, 2, 128, H, 128) u8, sf (pages, 2, 128, H, 4) u8]
+    const auto& sm = planes[0];
+    const auto& ex = planes[1];
+    TORCH_CHECK(sm.device() == dev && ex.device() == dev && sm.scalar_type() == at::kByte && ex.scalar_type() == at::kByte,
+                "inkling_attn: invalid MXFP8 SWA device or dtype");
+    TORCH_CHECK(sm.dim() == 5 && sm.size(1) == 2 && sm.size(2) == 128 && sm.size(4) == 128 &&
+                    ex.dim() == 5 && ex.size(0) == sm.size(0) && ex.size(1) == 2 && ex.size(2) == 128 &&
+                    ex.size(3) == sm.size(3) && ex.size(4) == 4 &&
+                    sm.select(0, 0).is_contiguous() && ex.select(0, 0).is_contiguous() &&
+                    sm.stride(0) == ex.stride(0),
+                "inkling_attn: invalid MXFP8 SWA layout or page stride");
+    inkling_attn::PackedKVView pv{};
+    pv.sm = sm.data_ptr<uint8_t>();
+    pv.ex = ex.data_ptr<uint8_t>();
+    pv.packed_stride = sm.stride(0);
+    pv.kv_heads = static_cast<int>(sm.size(3));
+    pv.num_pages = static_cast<int>(sm.size(0));
+    pv.kv_mode = 3;
+    return pv;
+  }
   TORCH_CHECK(planes.size() == 8, "inkling_attn: invalid packed KV cache");
   const auto& sm = planes[0];
-  TORCH_CHECK(sm.dim() == 5 && sm.size(1) == 2 && sm.size(2) == 128 && sm.size(4) == 128,
-              "inkling_attn: invalid packed SM plane");
-  const int64_t num_pages = sm.size(0);
-  const int64_t hkv = sm.size(3);
+  const auto& ex = planes[1];
+  int kv_mode = 0;
+  int64_t num_pages = sm.size(0);
+  int64_t hkv = 0;
+  if (sm.dim() == 5 && sm.size(1) == 2 && sm.size(2) == 128 && sm.size(4) == 128) {
+    hkv = sm.size(3);
+    if (ex.dim() == 5 && ex.size(4) == 4) {
+      kv_mode = 1;  // kv8m (per-32 MXFP8 K & V)
+    } else {
+      kv_mode = 0;  // kv12s (lossless 12-bit)
+    }
+  } else if (sm.dim() == 4 && sm.size(1) == 128 && sm.size(3) == 192) {
+    hkv = sm.size(2);
+    kv_mode = 2;  // kv8k4v (K=MXFP8, V=asymmetric per-32 uint4)
+  } else {
+    TORCH_CHECK(false, "inkling_attn: invalid packed SM plane");
+  }
   TORCH_CHECK(num_pages > 0 && num_pages < (int64_t(1) << 31) && hkv > 0,
               "inkling_attn: invalid packed KV page count or heads");
-  const std::vector<int64_t> inner_shapes[] = {
-      {2, 128, hkv, 128}, {2, 128, hkv, 64}, {hkv, 2, 64}, {hkv, 2, 5},
-      {hkv, 2}, {1}, {2, 128, hkv, 128}, {128, 128},
-  };
+  std::vector<int64_t> inner_shapes[8];
+  if (kv_mode == 0) {
+    inner_shapes[0] = {2, 128, hkv, 128};
+    inner_shapes[1] = {2, 128, hkv, 64};
+    inner_shapes[2] = {hkv, 2, 64};
+    inner_shapes[3] = {hkv, 2, 5};
+  } else if (kv_mode == 1) {
+    inner_shapes[0] = {2, 128, hkv, 128};
+    inner_shapes[1] = {2, 128, hkv, 4};
+    inner_shapes[2] = {1};
+    inner_shapes[3] = {1};
+  } else {
+    inner_shapes[0] = {128, hkv, 192};
+    inner_shapes[1] = {128, hkv, 20};
+    inner_shapes[2] = {1};
+    inner_shapes[3] = {1};
+  }
+  inner_shapes[4] = {hkv, 2};
+  inner_shapes[5] = {1};
+  inner_shapes[6] = {2, 128, hkv, 128};
+  inner_shapes[7] = {128, 128};
   for (int i = 0; i < 8; ++i) {
     const auto& plane = planes[i];
     const auto dtype = i < 2 ? at::kByte : i < 6 ? at::kInt : at::kShort;
@@ -70,6 +121,7 @@ inkling_attn::PackedKVView parse_packed_kv(const std::vector<torch::Tensor>& pla
   pv.stage_slots = static_cast<int>(planes[6].size(0));
   pv.overflow_slots = static_cast<int>(planes[7].size(0));
   pv.num_pages = static_cast<int>(num_pages);
+  pv.kv_mode = kv_mode;
   return pv;
 }
 
@@ -167,13 +219,18 @@ void fwd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
   const int64_t T = q.size(0), H = q.size(1);
   int64_t page_size, hkv, num_pages;
   if (packed_kv) {
-    TORCH_CHECK(window_left < 0 && packed_kv->size() == 8, "inkling_attn: invalid packed KV cache");
+    TORCH_CHECK((window_left < 0 && packed_kv->size() == 8) || (window_left >= 0 && packed_kv->size() == 2),
+                "inkling_attn: invalid packed KV cache");
     const auto& sm = (*packed_kv)[0];
-    TORCH_CHECK(sm.dim() == 5 && sm.size(1) == 2 && sm.size(2) == 128 && sm.size(4) == 128,
-                "inkling_attn: invalid packed SM plane");
+    if (sm.dim() == 5 && sm.size(1) == 2 && sm.size(2) == 128 && sm.size(4) == 128) {
+      hkv = sm.size(3);
+    } else if (sm.dim() == 4 && sm.size(1) == 128 && sm.size(3) == 192) {
+      hkv = sm.size(2);
+    } else {
+      TORCH_CHECK(false, "inkling_attn: invalid packed SM plane");
+    }
     num_pages = sm.size(0);
     page_size = 128;
-    hkv = sm.size(3);
   } else {
     for (const auto* c : {&k, &v}) {
       TORCH_CHECK(c->is_cuda() && c->scalar_type() == at::kBFloat16 && c->dim() == 4 && c->size(3) == inkling_attn::kD &&
@@ -243,6 +300,7 @@ void fwd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
     p.kv_heads = pv.kv_heads;
     p.stage_slots = pv.stage_slots;
     p.overflow_slots = pv.overflow_slots;
+    p.kv_mode = pv.kv_mode;
   } else {
     p.k = reinterpret_cast<const __nv_bfloat16*>(k.data_ptr());
     p.k_sp = k.stride(0);
@@ -348,24 +406,35 @@ void fwd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
                                             static_cast<int>(n_req), static_cast<int>(T));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
-  if (packed_kv) {
+  auto swa_w8_min_q_for_dev = [](int dev_idx) -> int {
+    // SM120 mode (w8_from_keys == 1): 8-warp single-barrier double-buffered SWA beats 4-warp once grid8 fills
+    // enough SM waves (> 4096 on 188-SM RTX PRO 6000; > 2048 on 82-SM RTX PRO 4500 where T=4096/5248 = 9.4/12 waves).
+    static int swa_sms_cache[16] = {0};
+    int sms = (dev_idx >= 0 && dev_idx < 16) ? swa_sms_cache[dev_idx] : 0;
+    if (sms <= 0) {
+      C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev_idx));
+      if (dev_idx >= 0 && dev_idx < 16) swa_sms_cache[dev_idx] = sms;
+    }
+    return (sms >= 128) ? 4096 : 2048;
+  };
+  if (packed_kv && window_left >= 0) {
+    // Direct MXFP8 SWA prefill (kv_mode=3, local sliding window): 4-warp or 8-warp, gated or ungated.
+    const bool use_swa_w8 = (warps == 4 && w8_from_keys == 1 && p.total_q > swa_w8_min_q_for_dev(q.device().index()));
+    const dim3 swa_blocks = use_swa_w8 ? dim3(static_cast<unsigned>(grid8)) : blocks;
+    const int64_t swa_warps = use_swa_w8 ? 8 : warps;
+    if (gated) {
+      if (packed) launch<true, true, true, true>(p, swa_blocks, swa_warps, stream);
+      else launch<true, false, true, true>(p, swa_blocks, swa_warps, stream);
+    } else if (packed) launch<true, true, true, false>(p, swa_blocks, swa_warps, stream);
+    else launch<true, false, true, false>(p, swa_blocks, swa_warps, stream);
+  } else if (packed_kv) {
     if (gated) {
       if (packed) launch_global<true, true, true>(p, blocks, warps, w8_from_keys, grid8, stream);
       else launch_global<false, true, true>(p, blocks, warps, w8_from_keys, grid8, stream);
     } else if (packed) launch_global<true, true>(p, blocks, warps, w8_from_keys, grid8, stream);
     else launch_global<false, true>(p, blocks, warps, w8_from_keys, grid8, stream);
   } else if (window_left >= 0) {
-    // SM120 mode (w8_from_keys == 1): 8-warp single-barrier double-buffered SWA beats 4-warp once grid8 fills
-    // enough SM waves (> 4096 on 188-SM RTX PRO 6000; > 2048 on 82-SM RTX PRO 4500 where T=4096/5248 = 9.4/12 waves).
-    static int swa_sms_cache[16] = {0};
-    const int dev_idx = q.device().index();
-    int sms = (dev_idx >= 0 && dev_idx < 16) ? swa_sms_cache[dev_idx] : 0;
-    if (sms <= 0) {
-      C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev_idx));
-      if (dev_idx >= 0 && dev_idx < 16) swa_sms_cache[dev_idx] = sms;
-    }
-    const int swa_w8_min_q = (sms >= 128) ? 4096 : 2048;
-    const bool use_swa_w8 = (warps == 4 && w8_from_keys == 1 && p.total_q > swa_w8_min_q);
+    const bool use_swa_w8 = (warps == 4 && w8_from_keys == 1 && p.total_q > swa_w8_min_q_for_dev(q.device().index()));
     const dim3 swa_blocks = use_swa_w8 ? dim3(static_cast<unsigned>(grid8)) : blocks;
     const int64_t swa_warps = use_swa_w8 ? 8 : warps;
     if (gated) {

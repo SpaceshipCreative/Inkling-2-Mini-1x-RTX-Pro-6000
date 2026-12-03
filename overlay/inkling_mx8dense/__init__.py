@@ -87,6 +87,14 @@ def _pack_qkvr(layer, split_sizes):
     w = layer.weight
     if w.ndim != 2 or w.dtype != torch.bfloat16 or not w.is_cuda or w.shape[1] % 128 != 0:
         return None
+    w_ptr, w_ver = w.data_ptr(), w._version
+    if w.stride() == (0, 0):
+        pico_pack = layer.__dict__.get("_pico12")
+        if pico_pack is None:
+            return None
+        from inkling_pico12 import ops as pico_ops
+
+        w = pico_ops.materialize(pico_pack)
     q_sz, k_sz, v_sz = split_sizes[0], split_sizes[1], split_sizes[2]
     n_total = w.shape[0]
     if sum(split_sizes) != n_total or len(split_sizes) < 6:
@@ -107,8 +115,8 @@ def _pack_qkvr(layer, split_sizes):
         if qr_sf is not None and k_sf is not None and v_sf is not None:
             STATE["packed_qkvr"] += 1
             return {
-                "ver": w._version,
-                "ptr": w.data_ptr(),
+                "ver": w_ver,
+                "ptr": w_ptr,
                 "q_sz": q_sz,
                 "k_sz": k_sz,
                 "v_sz": v_sz,
@@ -135,8 +143,8 @@ def _pack_qkvr(layer, split_sizes):
 
     STATE["packed_qkvr"] += 1
     return {
-        "ver": w._version,
-        "ptr": w.data_ptr(),
+        "ver": w_ver,
+        "ptr": w_ptr,
         "q_sz": q_sz,
         "k_sz": k_sz,
         "v_sz": v_sz,
@@ -159,10 +167,18 @@ def _pack_oproj(layer):
     w = layer.weight
     if w.ndim != 2 or w.dtype != torch.bfloat16 or not w.is_cuda or w.shape[1] % 128 != 0:
         return None
+    w_ptr, w_ver = w.data_ptr(), w._version
+    if w.stride() == (0, 0):
+        pico_pack = layer.__dict__.get("_pico12")
+        if pico_pack is None:
+            return None
+        from inkling_pico12 import ops as pico_ops
+
+        w = pico_ops.materialize(pico_pack)
     w_p, orig_n = _pad_rows(w, align=32)
     wq, wsf = mxfp8_quantize(w_p, is_sf_swizzled_layout=True)
     STATE["packed_oproj"] += 1
-    return {"ver": w._version, "ptr": w.data_ptr(), "orig_n": orig_n, "q": wq, "sf": wsf}
+    return {"ver": w_ver, "ptr": w_ptr, "orig_n": orig_n, "q": wq, "sf": wsf}
 
 
 def _patch_attn(attn_mod, parts, cfg):
@@ -239,7 +255,7 @@ def _patch_attn(attn_mod, parts, cfg):
                 aq, asfq = mxfp8_quantize(q_src.contiguous(), is_sf_swizzled_layout=True)
                 wqr_q, wqr_sf = pack["qr"]
                 oqr = mm_mxfp8(aq, wqr_q.t(), asfq, wqr_sf, out_dtype=torch.bfloat16, backend="b12x")
-                if m >= min_split:
+                if m >= min_split or w.stride() == (0, 0):
                     ak, asfk = mxfp8_quantize(k_src.contiguous(), is_sf_swizzled_layout=True)
                     av, asfv = mxfp8_quantize(v_src.contiguous(), is_sf_swizzled_layout=True)
                     wk_q, wk_sf = pack["k"]

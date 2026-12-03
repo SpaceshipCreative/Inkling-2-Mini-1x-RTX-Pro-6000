@@ -822,7 +822,7 @@ def prepare_partials(layer, q, page_table, seqused_k, rel_bias, scale, *, config
             ext.partials_cuda(
                 q, *planes, page_table, seqused_k, cu_arg, rel_bias, None, o, m, l,
                 float(scale), layer.page_stride, layer.pages, heads_k, qlen, group,
-                rel_bias.shape[-1], splits, ragged, pdl,
+                rel_bias.shape[-1], splits, ragged, pdl, int(layer.layout.mode),
             )
             return meta
 
@@ -907,7 +907,7 @@ def inkernel_bias_partials(layer, q, page_table, seqused_k, r, proj, scale, *, c
         ext.partials_cuda(
             q, *_planes(layer), page_table, seqused_k, cu_q if ragged else seqused_k,
             r, proj, o, m, l, float(scale), layer.page_stride, layer.pages, heads_k, qlen, group,
-            extent, splits, ragged, pdl,
+            extent, splits, ragged, pdl, int(layer.layout.mode),
         )
         if resources is not None:
             mw = 1 if qlen * group <= 16 else 2

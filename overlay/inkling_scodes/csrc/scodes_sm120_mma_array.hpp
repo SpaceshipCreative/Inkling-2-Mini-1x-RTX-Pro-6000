@@ -344,6 +344,8 @@ struct CollectiveMma<
     // scodes: codes [experts][row blocks][chunks][640] (+ tail padding), bases [experts][rows]
     uint8_t const* scodes_codes{nullptr};
     uint8_t const* scodes_bases{nullptr};
+    uint16_t const* scodes_esc_map{nullptr};
+    uint32_t const* scodes_esc_words{nullptr};
     int64_t scodes_expert_stride{0};   // bytes of codes per expert = row blocks * chunks * 640
     int32_t scodes_chunks{0};          // 128-K chunks per row block = K / 128
     int32_t scodes_rows{0};            // weight rows per expert (A rows, a multiple of 128)
@@ -390,6 +392,8 @@ struct CollectiveMma<
     LayoutSFB layout_SFB;
     uint8_t const* scodes_codes;
     uint8_t const* scodes_bases;
+    uint16_t const* scodes_esc_map;
+    uint32_t const* scodes_esc_words;
     int64_t scodes_expert_stride;
     int32_t scodes_chunks;
     int32_t scodes_rows;
@@ -489,6 +493,8 @@ struct CollectiveMma<
       args.layout_SFB,
       args.scodes_codes,
       args.scodes_bases,
+      args.scodes_esc_map,
+      args.scodes_esc_words,
       args.scodes_expert_stride,
       args.scodes_chunks,
       args.scodes_rows
@@ -976,9 +982,20 @@ struct CollectiveMma<
     // ptr_SFA[group] + (mblk * chunks + c) * 1024 + 4 t) are loaded one k tile ahead into registers.
     bool const scodes_esc = (scodes_base_byte & 0x80u) != 0u;
     uint32_t const* scodes_raw = nullptr;
+    int64_t scodes_raw_stride = inkling_scodes::kChunkWords;
     if (scodes_esc) {
-      scodes_raw = reinterpret_cast<uint32_t const*>(params.ptr_SFA[scodes_group])
-          + static_cast<int64_t>(scodes_mblk) * params.scodes_chunks * inkling_scodes::kChunkWords + scodes_tid;
+      if (params.scodes_esc_words != nullptr) {
+        uint32_t const eidx = static_cast<uint32_t>(__ldg(
+            params.scodes_esc_map + static_cast<int64_t>(scodes_group) * params.scodes_rows
+            + static_cast<int64_t>(scodes_mblk) * 128 + scodes_row));
+        scodes_raw = params.scodes_esc_words
+            + static_cast<int64_t>(eidx) * (static_cast<int64_t>(params.scodes_chunks) * 2)
+            + (scodes_tid >> 7);
+        scodes_raw_stride = 2;
+      } else {
+        scodes_raw = reinterpret_cast<uint32_t const*>(params.ptr_SFA[scodes_group])
+            + static_cast<int64_t>(scodes_mblk) * params.scodes_chunks * inkling_scodes::kChunkWords + scodes_tid;
+      }
     }
     uint32_t scodes_raw_next[ScodesChunksPerStage];
     auto scodes_prefetch = [&](int k_tile_abs) {
@@ -986,7 +1003,7 @@ struct CollectiveMma<
       for (int c = 0; c < ScodesChunksPerStage; ++c) {
         int const chunk = k_tile_abs * ScodesChunksPerStage + c;
         scodes_raw_next[c] = (scodes_esc && chunk < params.scodes_chunks)
-            ? __ldg(scodes_raw + static_cast<int64_t>(chunk) * inkling_scodes::kChunkWords) : 0u;
+            ? __ldg(scodes_raw + static_cast<int64_t>(chunk) * scodes_raw_stride) : 0u;
       }
     };
     scodes_prefetch(0);

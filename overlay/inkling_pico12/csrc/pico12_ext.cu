@@ -33,6 +33,48 @@ __global__ void k_tile_bf16(const uint8_t* __restrict__ src, uint8_t* __restrict
   }
 }
 
+__device__ __forceinline__ uint32_t dec_mad_u32(uint32_t a, uint32_t M, uint32_t c) {
+  return a * M + c;
+}
+
+// Bit-exact inverse of tile + bf16x_encode: packed bf16x -> natural [N, K] bf16 (16 bytes / thread).
+__global__ void k_decode_bf16x(const uint8_t* __restrict__ W, uint8_t* __restrict__ dst, int64_t N, int64_t K) {
+  const int64_t kt_tiles = K >> 5;
+  const int64_t T = (N >> 3) * kt_tiles;
+  const int64_t total_lanes = T << 5;
+  const uint8_t* __restrict__ sm_base = W;
+  const uint8_t* __restrict__ ex_base = W + T * 256;
+  const uint32_t* __restrict__ hdr = reinterpret_cast<const uint32_t*>(W + T * 384);
+  const size_t raw_off = (static_cast<size_t>(T) * 388u + 255u) & ~static_cast<size_t>(255u);
+  const uint8_t* __restrict__ raw_base = W + raw_off;
+  const int64_t rowb = K << 1;
+
+  for (int64_t idx = blockIdx.x * (int64_t)blockDim.x + threadIdx.x; idx < total_lanes;
+       idx += (int64_t)gridDim.x * blockDim.x) {
+    const int64_t tile = idx >> 5;
+    const int lane = static_cast<int>(idx & 31);
+    const uint32_t h = hdr[tile];
+    uint4 o;
+    if (static_cast<int32_t>(h) < 0) {
+      const size_t ridx = static_cast<size_t>(h & 0x7FFFFFFFu);
+      o = *reinterpret_cast<const uint4*>(raw_base + ridx * 512u + lane * 16);
+    } else {
+      const uint2 sm = *reinterpret_cast<const uint2*>(sm_base + tile * 256 + lane * 8);
+      const uint32_t e = *reinterpret_cast<const uint32_t*>(ex_base + tile * 128 + lane * 4);
+      const uint32_t e2 = e >> 8;
+      o.x = (__byte_perm(sm.x, 0, 0x1100) & 0x807F807Fu) | dec_mad_u32(e & 0x000F000Fu, 128u, h);
+      o.y = (__byte_perm(sm.x, 0, 0x3322) & 0x807F807Fu) | dec_mad_u32(e & 0x00F000F0u, 8u, h);
+      o.z = (__byte_perm(sm.y, 0, 0x1100) & 0x807F807Fu) | dec_mad_u32(e2 & 0x000F000Fu, 128u, h);
+      o.w = (__byte_perm(sm.y, 0, 0x3322) & 0x807F807Fu) | dec_mad_u32(e2 & 0x00F000F0u, 8u, h);
+    }
+    const int64_t nt = tile / kt_tiles;
+    const int64_t kt = tile - nt * kt_tiles;
+    const int64_t r = (nt << 3) + (lane >> 2);
+    const int64_t col_b = (kt << 6) + ((lane & 3) << 4);
+    *reinterpret_cast<uint4*>(dst + r * rowb + col_b) = o;
+  }
+}
+
 void check_weight(const torch::Tensor& w) {
   TORCH_CHECK(w.is_cuda(), "pico12: weight must be a CUDA tensor");
   TORCH_CHECK(w.scalar_type() == at::kBFloat16, "pico12: weight must be bfloat16");
@@ -141,12 +183,28 @@ void gemv_raw(const torch::Tensor& x, const torch::Tensor& tiled, int64_t N, int
                  at::cuda::getCurrentCUDAStream());
 }
 
+// Decode coded bf16x buffer directly back into natural [N, K] bf16 (bit-exact, no alloc, no host sync).
+void decode(const torch::Tensor& packed, int64_t N, int64_t K, const torch::Tensor& out) {
+  TORCH_CHECK(packed.is_cuda() && packed.scalar_type() == at::kByte && packed.is_contiguous(), "pico12: bad packed");
+  TORCH_CHECK(out.is_cuda() && out.scalar_type() == at::kBFloat16 && out.dim() == 2 && out.is_contiguous(),
+              "pico12: out must be contiguous CUDA bf16 [N, K]");
+  TORCH_CHECK(out.size(0) == N && out.size(1) == K && N % 8 == 0 && K % 32 == 0, "pico12: bad decode shape");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(out.data_ptr()) % 16 == 0, "pico12: out not 16-byte aligned");
+  const c10::cuda::CUDAGuard guard(out.device());
+  const int64_t total_lanes = (N / 8) * (K / 32) * 32;
+  const int grid = static_cast<int>(std::min<int64_t>((total_lanes + 255) / 256, 2048));
+  k_decode_bf16x<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      packed.data_ptr<uint8_t>(), reinterpret_cast<uint8_t*>(out.data_ptr()), N, K);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "inkling_pico12: pico's packed 12-bit BF16 GEMV (pico by Andy Shu, MIT)";
   m.def("tile", &tile, "natural [N, K] bf16 -> pico's tiled byte layout");
   m.def("encode", &encode, "bf16 [N, K] -> (coded uint8 buffer, raw tiles, tiles); verified exact");
+  m.def("decode", &decode, "coded bf16x -> natural [N, K] bf16 (bit-exact)");
   m.def("check", &check, "pieces of the tiled weight the coded one does not decode to");
   m.def("gemv", &gemv, "out[M, N] = x[M, K] @ W^T on the coded weight (M <= 16)");
   m.def("gemv_raw", &gemv_raw, "out[M, N] = x[M, K] @ W^T on the raw tiled weight (M <= 16)");

@@ -63,6 +63,7 @@ class SideGuard:
         self.live = first.live
         self.fallback = first.fallback_pages
         self.overflow = first.overflow_locks.numel()
+        self.quantized = int(getattr(first.layout, "mode", 0)) > 0
         self.page_heads = 2 * first.heads
         self.lost_word = EVENT_LOST
         self.prefill_pages = -(-max(1, int(prefill_tokens)) // page) + 2
@@ -115,8 +116,11 @@ class SideGuard:
         live_used = max(row[0] for row in rows)
         fallback_used = max(row[1] for row in rows)
         overflow_used = max(row[2] for row in rows)
-        self.free_pages = min((self.fallback - row[1]) + (self.overflow - row[2]) // self.page_heads
-                              for row in rows)
+        if self.quantized:
+            self.free_pages = 10**9
+        else:
+            self.free_pages = min((self.fallback - row[1]) + (self.overflow - row[2]) // self.page_heads
+                                  for row in rows)
         self.live_free = self.live - live_used
         self.observed += 1
         high = tuple(max(a, b) for a, b in zip(self.high, (live_used, overflow_used, fallback_used)))

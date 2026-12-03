@@ -244,9 +244,16 @@ def _register_config(module):
             if os.environ.get("SGLANG_DEBUG_POISON_POOL", "0").strip().lower() not in ("", "0", "false"):
                 raise IncompatibleImage("inkling_kv12s requires zero-initialized page envelopes")
             if any(getattr(memory, flag, False) for flag in (
-                "enable_hierarchical_cache", "enable_lmcache", "enable_unified_cache_external_linker",
+                "enable_lmcache", "enable_unified_cache_external_linker",
             )):
                 raise IncompatibleImage("inkling_kv12s does not support external cache transfer")
+            if getattr(memory, "enable_hierarchical_cache", False):
+                from .storage import Layout as _Layout
+                if _POOL != "static" or _Layout(8).mode == 0:
+                    raise IncompatibleImage(
+                        "inkling_kv12s: --enable-hierarchical-cache requires INKLING_KV12S_POOL=static "
+                        "and a self-contained KV format (kv8m or kv8k4v)"
+                    )
             from sglang.srt.speculative.ragged_verify import RaggedVerifyMode, read_ragged_verify_mode
 
             if spec.speculative_algorithm is not None and read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
@@ -1031,7 +1038,7 @@ def _register_backend(module):
     def get_layer(backend, layer):
         route = backend.kv_layers.layer(layer.layer_id)
         view = route.view
-        if getattr(view, "is_inkling_kv12s", False):
+        if getattr(view, "is_inkling_kv12s", False) or getattr(view, "is_inkling_swa_mxfp8", False):
             return view.layers[route.view_layer_id]
         return None
 
@@ -1096,8 +1103,14 @@ def _register_backend(module):
         return forward
 
     def make_fa(original):
+        from .swa_mxfp8 import MXFP8SWALayer, dispatch_swa_mxfp8_fa4
+
         def flash(self, *args, ver, **kwargs):
             layer = kwargs.get("k_cache")
+            if isinstance(layer, MXFP8SWALayer):
+                if args or ver != 4 or kwargs.get("v_cache") is not layer:
+                    raise RuntimeError("inkling_kv12s(swa_mxfp8): unsupported FA4 dispatch")
+                return dispatch_swa_mxfp8_fa4(lambda **call: original(self, ver=ver, **call), layer, kwargs)
             if not isinstance(layer, Layer):
                 return original(self, *args, ver=ver, **kwargs)
             if args or ver != 4 or kwargs.get("v_cache") is not layer:
@@ -1117,10 +1130,31 @@ def _register_backend(module):
 
 def _register_partials(module):
     from .storage import Layer
+    from .swa_mxfp8 import MXFP8SWALayer, partials as swa_mxfp8_partials
 
     def make_partials(original):
         def call(q, k_cache, v_cache, page_table, seqused_k, rel_bias, softmax_scale, out, *,
                  window_size_left, verify):
+            if isinstance(k_cache, MXFP8SWALayer):
+                import torch
+
+                visit = _FORWARD.get()
+                layout = {"cu_q": visit.cu_q, "qmax": visit.qmax} if visit is not None and visit.ragged else {}
+                wl = 1023 if window_size_left is None else int(window_size_left)
+                proj = None
+                if rel_bias.shape[-1] == 128:
+                    from inkling_vattn.patch import _take
+
+                    proj = _take(rel_bias)
+                    if proj is None:
+                        raise RuntimeError("inkling_kv12s(swa_mxfp8): missing verify bias marker")
+                    if not _INKERNEL_BIAS:
+                        rel_bias = torch.einsum("thd,de->the", rel_bias[..., :proj.shape[0]], proj)
+                        proj = None
+                return swa_mxfp8_partials(
+                    k_cache, q, page_table, seqused_k, rel_bias, softmax_scale,
+                    window_size_left=wl, proj=proj, **layout,
+                )
             if not isinstance(k_cache, Layer):
                 return original(q, k_cache, v_cache, page_table, seqused_k, rel_bias, softmax_scale, out,
                                 window_size_left=window_size_left, verify=verify)
@@ -1546,6 +1580,9 @@ def _register_static_pools(module):
                     "swa_v_head_dim": self.model_config.swa_v_head_dim,
                     "v_head_dim": self.model_config.v_head_dim,
                 }
+            from . import swa_mxfp8
+
+            swa_pool_cls = swa_mxfp8.pool_class() if swa_mxfp8.SWA_KV_FP8 else None
             return module.SWAKVPool(
                 size=full_max_total_num_tokens,
                 size_swa=swa_max_total_num_tokens,
@@ -1559,6 +1596,7 @@ def _register_static_pools(module):
                 enable_kv_cache_copy=(module.get_spec().speculative_algorithm is not None),
                 token_to_kv_pool_class=mha_pool_class,
                 full_kv_pool_class=static.pool_class(),
+                swa_kv_pool_class=swa_pool_cls,
                 full_kv_pool_kwargs={
                     "page_size": self.pool_page_size, "enable_memory_saver": False, "device": self.device,
                     "head_num": head_num, "head_dim": self.model_config.head_dim,
@@ -1654,6 +1692,13 @@ def _register_static_sizing(module):
                             "for stock pricing)")
                     self._draft_cell_size -= lanes * lane
                     self._draft_swa_cell_size += lanes * lane
+                from . import swa_mxfp8
+
+                if swa_mxfp8.SWA_KV_FP8:
+                    self._swa_per_token = swa_mxfp8.visit_token_bytes(
+                        heads=kvc.model_config.get_swa_num_kv_heads(module.get_parallel().attn_tp_size)
+                        if hasattr(kvc.model_config, "get_swa_num_kv_heads") else static.HEADS
+                    )
                 self._recompute_cell_size()
         return configure
 
@@ -1779,6 +1824,53 @@ def register():
         when_imported(target, patch)
 
 
+def _register_hicache(module):
+    """hybrid_pool_assembler: use UnifiedPageEnvelopeHostPool for self-contained packed global (kv8m/kv8k4v)
+    and MXFP8 SWA static pools so SGLang's native HiCache offloads & restores complete page envelopes over DMA."""
+    original = module.build_kv_host_pool
+
+    def build_kv_host_pool(
+        *,
+        kv_pool,
+        page_size,
+        host_size=None,
+        mtp_draft_device_pools=(),
+        pool_label="kv",
+    ):
+        if (getattr(kv_pool, "is_inkling_kv12s", False) or getattr(kv_pool, "is_inkling_swa_mxfp8", False)):
+            if mtp_draft_device_pools:
+                raise IncompatibleImage(
+                    "inkling_kv12s: HiCache page-envelope host pool does not support packed MTP drafts"
+                )
+            memory = module.get_memory()
+            eff_size = memory.hicache_size if host_size is None else host_size
+            host_pool = module.UnifiedPageEnvelopeHostPool(
+                kv_pool,
+                memory.hicache_ratio,
+                eff_size,
+                page_size,
+                memory.hicache_mem_layout,
+                allocator_type=module._get_allocator_type(),
+                pool_label=pool_label,
+            )
+            LOG.info(
+                "inkling_kv12s: attached HiCache page-envelope host pool [%s]: %d host pages (%d tokens, "
+                "%.2f GiB pinned DDR5, item=%d B/page)",
+                pool_label, host_pool.page_num, host_pool.size,
+                (host_pool.page_num * host_pool.item_bytes) / 2**30, host_pool.item_bytes,
+            )
+            return host_pool
+        return original(
+            kv_pool=kv_pool,
+            page_size=page_size,
+            host_size=host_size,
+            mtp_draft_device_pools=mtp_draft_device_pools,
+            pool_label=pool_label,
+        )
+
+    module.build_kv_host_pool = build_kv_host_pool
+
+
 def register_static():
     """The packed store on the static (non-unified) pools: see static.py."""
     if _DFLASH_SETTLE is None:
@@ -1787,6 +1879,7 @@ def register_static():
     patches = (
         ("sglang.srt.mem_cache.kv_cache_configurator", _register_config),
         ("sglang.srt.mem_cache.kv_cache_configurator", _register_static_pools),
+        ("sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler", _register_hicache),
         ("sglang.srt.model_executor.pool_configurator", _register_static_sizing),
         ("sglang.srt.mem_cache.allocator.paged", _register_static_release),
         ("sglang.srt.mem_cache.swa_memory_pool", _register_static_swa_pool),

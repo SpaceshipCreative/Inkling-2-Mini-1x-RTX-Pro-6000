@@ -37,6 +37,7 @@ SWAP_OVERRIDE_MAX_TOKENS = 3072
 SWAP_OVERRIDE_TILE = (32, 256)
 MAX_TOKENS = int(os.environ.get("INKLING_SCODES_MAX_TOKENS", "0") or 0)
 FUSED_ROUTE = os.environ.get("INKLING_SCODES_FUSED_ROUTE", "1").strip().lower() not in ("", "0", "off", "none", "false", "no")
+DROP_RAW_SCALES = os.environ.get("INKLING_DROP_DUP_WEIGHTS", "").strip().lower() not in ("", "0", "off", "none", "false", "no")
 CHECKS_PER_CONFIG = 3  # eager self-checks per (n, k, tile) before the config counts as checked
 MARK = "_inkling_scodes_wrapped"
 ATTR = "_inkling_scodes"
@@ -120,11 +121,14 @@ def encode_experts(experts):
             continue
         try:
             codes, bases, stride = encode.encode(torch, scale.data, n, k)
+            esc_map = esc_words = None
+            if DROP_RAW_SCALES:
+                esc_map, esc_words = encode.build_escape_table(torch, scale.data, bases, n, k)
         except encode.ScodesError as exc:
             _log(f"{name} {tuple(weight.shape)} stays stock: {exc}")
             setattr(scale, ATTR, None)
             continue
-        setattr(scale, ATTR, (codes, bases, stride, n, k))
+        setattr(scale, ATTR, (codes, bases, stride, n, k, esc_map, esc_words))
         STATE["encoded"].append((name, e, n, k, scale.numel(), codes.numel() + bases.numel()))
     if any(getattr(getattr(experts, nm + "_scale", None), ATTR, None) is not None for nm in ("w13", "w2")):
         # SGLang's direct tensor updates skip _load_shard/post_load_weights and would leave stale codes.
@@ -135,6 +139,39 @@ def encode_experts(experts):
 
         kernel.module()  # build/load the JIT module now, never during graph capture
         kernel.prepare(torch, scale.device)
+        if DROP_RAW_SCALES:
+            freed = 0
+            for nm in ("w13", "w2"):
+                sc = getattr(experts, nm + "_scale", None)
+                coded = getattr(sc, ATTR, None) if sc is not None else None
+                if coded is None or sc.stride() == (0,) * sc.ndim:
+                    continue
+                codes, bases, stride, n, k, esc_map, esc_words = coded
+                if esc_map is None or esc_words is None:
+                    continue
+                e = bases.shape[0]
+                decoded = kernel.decode_swizzled(torch, codes, bases, esc_map, esc_words, stride, e, n, k, sc.dtype)
+                if not torch.equal(decoded.view(torch.uint8), sc.data.contiguous().view(torch.uint8).reshape(e, -1)):
+                    _log(f"FATAL scodes_decode_swizzled bit mismatch on {nm} [{e}, {n}, {k}]")
+                    raise SystemExit(78)
+                freed += sc.numel() * sc.element_size()
+                sc.data = torch.empty(1, dtype=sc.dtype, device=sc.device).as_strided(sc.shape, (0,) * sc.ndim)
+            if freed > 0:
+                STATE["freed_raw_bytes"] = STATE.get("freed_raw_bytes", 0) + freed
+
+
+def materialize_scale(scale, experts_count):
+    """Return contiguous swizzled scales, decoding from scodes into shared 1-layer scratch if raw storage was dropped."""
+    if scale.stride() != (0,) * scale.ndim:
+        return scale
+    coded = getattr(scale, ATTR, None)
+    if coded is None:
+        return scale
+    import torch
+    from . import kernel
+
+    codes, bases, stride, n, k, esc_map, esc_words = coded
+    return kernel.decode_swizzled(torch, codes, bases, esc_map, esc_words, stride, experts_count, n, k, scale.dtype)
 
 
 def reencode(scale):
@@ -143,7 +180,7 @@ def reencode(scale):
 
     from . import encode
 
-    codes, bases, stride, n, k = getattr(scale, ATTR)
+    codes, bases, stride, n, k, esc_map, esc_words = getattr(scale, ATTR)
     try:
         new_codes, new_bases, new_stride = encode.encode(torch, scale.data, n, k)
     except encode.ScodesError as exc:
@@ -152,6 +189,13 @@ def reencode(scale):
         raise SystemExit(78)
     codes.copy_(new_codes)
     bases.copy_(new_bases)
+    if esc_map is not None and esc_words is not None:
+        new_em, new_ew = encode.build_escape_table(torch, scale.data, new_bases, n, k)
+        if new_ew.shape[0] > esc_words.shape[0]:
+            _log("FATAL reloaded escape rows exceed captured buffer; restart server")
+            raise SystemExit(78)
+        esc_map.copy_(new_em)
+        esc_words[: new_ew.shape[0]].copy_(new_ew)
 
 
 def _call_routed_partial(module, down, offsets, src2dst, top_k, nvfp4_scales, out_dtype):
@@ -177,7 +221,7 @@ def _resolve_coded_tile(grouped_sm120, weight, weight_scales, tokens, check, cap
     coded = getattr(weight_scales, ATTR, None)
     if coded is None or (MAX_TOKENS > 0 and tokens > MAX_TOKENS):
         return None
-    codes, bases, stride, n, k = coded
+    codes, bases, stride, n, k, esc_map, esc_words = coded
     _, wn, packed_width = weight.shape
     if (wn, packed_width * 2) != (n, k):
         return None
@@ -194,7 +238,7 @@ def _resolve_coded_tile(grouped_sm120, weight, weight_scales, tokens, check, cap
         done = STATE["checked"].get(key, 0)
         if done < (1 if capturing else CHECKS_PER_CONFIG):
             return None
-    return codes, bases, stride, n, k, tile_n, tile_k
+    return codes, bases, stride, n, k, tile_n, tile_k, esc_map, esc_words
 
 
 def _wrap_moe(module):
@@ -279,8 +323,8 @@ def _wrap_moe(module):
                     t2 = _resolve_coded_tile(grouped_sm120, experts.w2_weight, experts.w2_scale, tokens, check, capturing)
                     if t13 is None or t2 is None:
                         return orig_fwd(self, x, forward_batch=forward_batch, combine=combine)
-                    c13, b13, s13, n13, k13, tn13, tk13 = t13
-                    c2, b2, s2, n2, k2, tn2, tk2 = t2
+                    c13, b13, s13, n13, k13, tn13, tk13, em13, ew13 = t13
+                    c2, b2, s2, n2, k2, tn2, tk2, em2, ew2 = t2
                     rows = tokens * 8
                     v1, sc1, amax1 = experts_sm120._nvfp4_outputs(rows=rows, width=k13, experts=128, device=dev)
                     gate_up = torch.empty((rows, n13), dtype=torch.bfloat16, device=dev)
@@ -301,6 +345,7 @@ def _wrap_moe(module):
                     kernel.grouped_gemm_precomputed(
                         torch, w13_ws, float_ws, v1, sc1, experts.w13_weight, experts.w13_scale,
                         offsets, c13, b13, s13, n13, k13, tn13, tk13, gate_up,
+                        esc_map=em13, esc_words=ew13,
                     )
                     experts_sm120._module(k2).nvfp4_swiglu_quantize(
                         gate_up, amax1, experts.w13_amax, experts.w13_outer_scale_denominator,
@@ -309,6 +354,7 @@ def _wrap_moe(module):
                     kernel.grouped_gemm_precomputed(
                         torch, w2_ws, float_ws, v2, sc2, experts.w2_weight, experts.w2_scale,
                         offsets, c2, b2, s2, n2, k2, tn2, tk2, down,
+                        esc_map=em2, esc_words=ew2,
                     )
                     nvfp4_scales = (amax2, experts.w2_amax, experts.w2_outer_scale_denominator)
                     out = _call_routed_partial(module, down, offsets, src2dst, 8, nvfp4_scales, xc.dtype)
@@ -343,14 +389,24 @@ def _wrap_gemm(module):
 
     from . import kernel
 
+    def _stock_with_scales(values, scales, weight, weight_scales, offsets, tokens, coded):
+        import torch
+
+        if coded is not None and weight_scales.stride() == (0,) * weight_scales.ndim:
+            codes, bases, stride, n, k, esc_map, esc_words = coded
+            weight_scales = kernel.decode_swizzled(
+                torch, codes, bases, esc_map, esc_words, stride, weight.shape[0], n, k, weight_scales.dtype
+            )
+        return stock(values, scales, weight, weight_scales, offsets, tokens)
+
     def nvfp4_expert_matmul(values, scales, weight, weight_scales, offsets, tokens):
         import torch
 
         coded = getattr(weight_scales, ATTR, None)
         if coded is None or not values.shape[0] or (MAX_TOKENS > 0 and tokens > MAX_TOKENS):
             STATE["stock_calls"] += 1
-            return stock(values, scales, weight, weight_scales, offsets, tokens)
-        codes, bases, stride, n, k = coded
+            return _stock_with_scales(values, scales, weight, weight_scales, offsets, tokens, coded)
+        codes, bases, stride, n, k, esc_map, esc_words = coded
         experts, wn, packed_width = weight.shape
         stock_tactic = module._tiles(tokens=tokens, width=packed_width * 2)
         swap_ab, tile_n, tile_k = stock_tactic
@@ -360,10 +416,10 @@ def _wrap_gemm(module):
             tile_n, tile_k = SWAP_OVERRIDE_TILE
         elif not swap_ab:
             STATE["stock_calls"] += 1
-            return stock(values, scales, weight, weight_scales, offsets, tokens)
+            return _stock_with_scales(values, scales, weight, weight_scales, offsets, tokens, coded)
         if (tile_n, tile_k) not in kernel.TILES or (wn, packed_width * 2) != (n, k):
             STATE["stock_calls"] += 1
-            return stock(values, scales, weight, weight_scales, offsets, tokens)
+            return _stock_with_scales(values, scales, weight, weight_scales, offsets, tokens, coded)
         # Checked per (shape, stock tactic, coded tile): an override of a non-swap tactic is qualified separately.
         key = (n, k, tuple(stock_tactic), (tile_n, tile_k))
         done = STATE["checked"].get(key, 0)
@@ -372,12 +428,12 @@ def _wrap_gemm(module):
             if torch.cuda.is_current_stream_capturing():
                 if done == 0:
                     STATE["stock_calls"] += 1
-                    return stock(values, scales, weight, weight_scales, offsets, tokens)
+                    return _stock_with_scales(values, scales, weight, weight_scales, offsets, tokens, coded)
             else:
-                ref = stock(values, scales, weight, weight_scales, offsets, tokens)
+                ref = _stock_with_scales(values, scales, weight, weight_scales, offsets, tokens, coded)
         out = torch.empty((values.shape[0], n), dtype=torch.bfloat16, device=values.device)
         kernel.grouped_gemm(torch, values, scales, weight, weight_scales, offsets, codes, bases, stride,
-                            tile_n, tile_k, out)
+                            tile_n, tile_k, out, esc_map=esc_map, esc_words=esc_words)
         STATE["calls"] += 1
         if ref is not None:
             if not torch.equal(ref.view(torch.int16), out.view(torch.int16)):

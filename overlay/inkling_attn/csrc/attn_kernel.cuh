@@ -49,7 +49,7 @@ struct Params {
   const int *esc, *off, *overflow_ref, *flags;
   const uint16_t *staging, *overflow;
   long long packed_stride;
-  int kv_heads, stage_slots, overflow_slots;
+  int kv_heads, stage_slots, overflow_slots, kv_mode;
   const int* page_table;   // [B, max_pages]
   long long pt_s;
   const int* cu_q;         // [n_req + 1]
@@ -156,7 +156,7 @@ __global__ void pack_proj(const __nv_bfloat16* __restrict__ proj, __nv_bfloat16*
 __device__ __forceinline__ uint4 packed_vector(const Params& p, int page, int kind,
                                                int head, int row, int dim, bool valid) {
   const PackedKVView pv{p.sm, p.ex, p.esc, p.off, p.overflow_ref, p.flags, p.staging, p.overflow,
-                        p.packed_stride, p.kv_heads, p.stage_slots, p.overflow_slots, p.num_pages};
+                        p.packed_stride, p.kv_heads, p.stage_slots, p.overflow_slots, p.num_pages, p.kv_mode};
   return unpack_kv12s_vec8(pv, page, kind, head, row, dim, valid);
 }
 
@@ -175,7 +175,7 @@ template <bool kLocal, bool kPacked, int kW, bool kPackedKV = false, bool kGate 
 __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
   constexpr int kThr = kW * 32;
   constexpr int kBMw = 16 * kW;
-  constexpr bool kDblBuf = (kW == 8 && !kPackedKV);
+  constexpr bool kDblBuf = (kW == 8);
   constexpr bool kZeroSmemBias = (kW == 8);
   constexpr int kBufs = kDblBuf ? 2 : 1;
   using namespace dev;

@@ -21,6 +21,8 @@ struct ScodesArgs {
   int* m_indptr;         // [experts + 1]
   uint8_t const* codes;  // scale codes
   uint8_t const* bases;  // row bases [experts][n]
+  uint16_t const* esc_map = nullptr;    // optional [experts][n] escape row index (when raw weight_scales dropped)
+  uint32_t const* esc_words = nullptr;  // optional [num_esc][2 * (k/128)] swizzled SFA words for escape rows
   int64_t expert_stride; // bytes of codes per expert
   int n;
   int k;

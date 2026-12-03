@@ -507,6 +507,7 @@ class DeviceLayer(Layer):
         self._launch_publish(loc, k, v, tentative=tentative, promote=False)
 
     def _launch_pack(self, loc, k, v, *, promote):
+        mode = int(self.layout.mode)
         ext = _cuda_pack_ext(self.device) if (PAGE == 128 and DIM == 128 and CHUNK == 32 and CAP == 64 and EXP_LO == 116) else None
         if ext is not None:
             sm, ex, esc, off, refs, flags = self.planes
@@ -514,9 +515,11 @@ class DeviceLayer(Layer):
                 loc, k, v, sm, ex, esc, off, refs, flags,
                 self.stage, self.overflow, self.overflow_locks, self.fail,
                 self.pages, self.heads, self.page_stride, self.live,
-                bool(promote), bool(self.force_overflow),
+                bool(promote), bool(self.force_overflow), mode,
             )
             return
+        if mode != 0:
+            raise RuntimeError("inkling_kv12s: kv8m/kv8k4v packing requires SM120 CUDA pack extension (INKLING_KV12S_CUDA_PACK=1)")
         _pack[(loc.numel(), self.heads, 2)](
             loc, k, v, *self.planes, self.stage, self.overflow, self.overflow_locks, self.fail,
             loc.numel(), self.pages, PAGE, self.heads, DIM, self.page_stride,
@@ -796,12 +799,23 @@ class LaneGroup:
         if not pages.numel():
             return
         count = pages.numel()
-        _pack_lanes[(count, first.heads, 2 * lanes)](
-            pages, *first.planes, first.stage, first.overflow, first.overflow_locks, first.fail, self.deltas,
-            count, first.pages, PAGE, first.heads, DIM, first.page_stride, *first.stage.stride()[:2],
-            first.overflow.shape[0], STAGE_SHIFT, STAGE_MASK, CAP, CHUNK, EXP_LO, first.live, first.force_overflow,
-            LANE_KINDS, num_warps=8,
-        )
+        mode = int(first.layout.mode)
+        if mode > 0:
+            ext = _cuda_pack_ext(first.device)
+            if ext is None:
+                raise RuntimeError("inkling_kv12s: kv8m/kv8k4v settle requires SM120 CUDA extension")
+            sm, ex, esc, off, refs, flags = first.planes
+            ext.pack_lanes_quant_cuda(
+                pages, sm, ex, refs, flags, first.stage, self.deltas,
+                first.pages, first.heads, first.page_stride, first.live, lanes, mode,
+            )
+        else:
+            _pack_lanes[(count, first.heads, 2 * lanes)](
+                pages, *first.planes, first.stage, first.overflow, first.overflow_locks, first.fail, self.deltas,
+                count, first.pages, PAGE, first.heads, DIM, first.page_stride, *first.stage.stride()[:2],
+                first.overflow.shape[0], STAGE_SHIFT, STAGE_MASK, CAP, CHUNK, EXP_LO, first.live, first.force_overflow,
+                LANE_KINDS, num_warps=8,
+            )
         _publish_lanes[(count, lanes)](
             pages, first.planes[-1], first.stage_locks, first.fail, first.planes[4], first.overflow_locks,
             first.stage, first.events, self.deltas, count, first.pages, PAGE, first.heads, DIM, first.page_stride,

@@ -310,8 +310,8 @@ __global__ void unpack_kv12s_kv_bf16_mxv(const inkling_attn::PackedKVView pv,
   const bool page_ok = phys > 0 && phys < pv.num_pages;
   const long long start = page_ok ? static_cast<long long>(phys) * pv.packed_stride : 0;
   const int flag = page_ok ? pv.flags[start / sizeof(int)] : 0;
-  const int ref_k = (flag == 1) ? pv.overflow_ref[start / sizeof(int) + h * 2] : 0;
-  const int ref_v = (flag == 1) ? pv.overflow_ref[start / sizeof(int) + h * 2 + 1] : 0;
+  const int ref_k = (flag == 1 && pv.kv_mode == 0) ? pv.overflow_ref[start / sizeof(int) + h * 2] : 0;
+  const int ref_v = (flag == 1 && pv.kv_mode == 0) ? pv.overflow_ref[start / sizeof(int) + h * 2 + 1] : 0;
 
   const int tid = threadIdx.x;
   const int dim = (tid & 15) * 8;
@@ -390,8 +390,8 @@ __global__ void unpack_kv12s_kv_mxk_mxv(const inkling_attn::PackedKVView pv,
   const bool page_ok = phys > 0 && phys < pv.num_pages;
   const long long start = page_ok ? static_cast<long long>(phys) * pv.packed_stride : 0;
   const int flag = page_ok ? pv.flags[start / sizeof(int)] : 0;
-  const int ref_k = (flag == 1) ? pv.overflow_ref[start / sizeof(int) + h * 2] : 0;
-  const int ref_v = (flag == 1) ? pv.overflow_ref[start / sizeof(int) + h * 2 + 1] : 0;
+  const int ref_k = (flag == 1 && pv.kv_mode == 0) ? pv.overflow_ref[start / sizeof(int) + h * 2] : 0;
+  const int ref_v = (flag == 1 && pv.kv_mode == 0) ? pv.overflow_ref[start / sizeof(int) + h * 2 + 1] : 0;
 
   constexpr int kSbfStride = kD + 8;  // 136 BF16 = 272 B -> 0 SMEM bank conflicts on uint4 writes & uint2 reads
   __shared__ __align__(16) __nv_bfloat16 s_bf[32][kSbfStride];

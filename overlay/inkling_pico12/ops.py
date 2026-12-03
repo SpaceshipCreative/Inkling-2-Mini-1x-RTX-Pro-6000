@@ -163,6 +163,55 @@ def weight_current(weight, pack):
     return False
 
 
+_DECODE_SCRATCH = {}
+
+
+def is_dropped(weight):
+    """True if `weight` is a 0-stride stub whose raw BF16 storage was freed in favor of its bf16x pack."""
+    return isinstance(weight, torch.Tensor) and weight.dim() == 2 and weight.stride() == (0, 0) and weight.numel() > 0
+
+
+def materialize(pack):
+    """Decode a coded bf16x Pack into a reusable 1-layer [N, K] BF16 scratch buffer (bit-exact)."""
+    need = pack.n * pack.k
+    dev = pack.buf.device
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    buf = _DECODE_SCRATCH.get(idx)
+    if buf is None or buf.numel() < need:
+        buf = torch.empty(need, dtype=torch.bfloat16, device=dev)
+        _DECODE_SCRATCH[idx] = buf
+    out = buf[:need].view(pack.n, pack.k)
+    EXT.decode(pack.buf, pack.n, pack.k, out)
+    return out
+
+
+def decode_temp(pack):
+    """Decode a coded bf16x Pack into a freshly allocated [N, K] BF16 tensor (caller owns and frees)."""
+    out = torch.empty((pack.n, pack.k), dtype=torch.bfloat16, device=pack.buf.device)
+    EXT.decode(pack.buf, pack.n, pack.k, out)
+    return out
+
+
+def drop_raw_weight(param, pack, *, heads_dict=None, wide_entry=None, wide_heads=None):
+    """Replace `param.data` with a 2-byte (N, K) stride-(0, 0) stub, freeing the duplicate BF16 storage."""
+    if is_dropped(param):
+        return 0
+    old_ptr = param.data_ptr()
+    freed = param.numel() * param.element_size()
+    stub = torch.empty(1, dtype=param.dtype, device=param.device).as_strided((pack.n, pack.k), (0, 0))
+    new_ptr = stub.data_ptr()
+    param.data = stub
+    pack.wptr = new_ptr
+    if heads_dict is not None and old_ptr in heads_dict:
+        heads_dict[new_ptr] = heads_dict.pop(old_ptr)
+    if wide_entry is not None:
+        wide_entry.weight = stub
+        wide_entry.wptr = new_ptr
+    if wide_heads is not None and old_ptr in wide_heads:
+        wide_heads[new_ptr] = wide_heads.pop(old_ptr)
+    return freed
+
+
 def eligible(x, pack, max_m=None):
     m = rows_of(x)
     return 0 < m <= (SET.max_m if max_m is None else max_m) and x_ok(x, pack.k) and mode_ok()

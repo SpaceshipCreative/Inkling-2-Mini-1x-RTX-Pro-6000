@@ -182,9 +182,10 @@ UNQUANT = "sglang.srt.layers.quantization.unquant"
 ATTN = "sglang.srt.models.inkling_common.inkling2_attn"
 MODEL = "sglang.srt.models.inkling2"
 MTP = "sglang.srt.models.inkling2_mtp"
+RUNNER = "sglang.srt.model_executor.model_runner"
 
 
-def hook_plan(levers):
+def hook_plan(levers, drop_raw=False):
     """(module, patches.<callback>) pairs the levers need, in registration order."""
     out = [(UNQUANT, "patch_unquant")]
     if "dense" in levers:
@@ -193,6 +194,8 @@ def hook_plan(levers):
         out.append((MODEL, "patch_model"))
     if {"draft", "drafthead"} & set(levers):
         out.append((MTP, "patch_mtp"))
+    if drop_raw and ({"dense", "lmhead"} & set(levers)):
+        out.append((RUNNER, "patch_runner"))
     return out
 
 
@@ -243,8 +246,9 @@ def install(levers=None, env=None, sglang_root=None):
 
     from . import _hook  # no torch / sglang import here: the callbacks import them when their module loads
 
+    drop_raw = env.get("INKLING_DROP_DUP_WEIGHTS", "").strip().lower() not in ("", "0", "no", "off", "false")
     STATE.update(levers=levers, cfg=cfg)
-    for module, callback in hook_plan(levers):
+    for module, callback in hook_plan(levers, drop_raw=drop_raw):
         _hook.when_imported(module, _callback(callback))
     STATE.update(installed=True, levers=levers, cfg=cfg)
     if cfg["verbose"]:

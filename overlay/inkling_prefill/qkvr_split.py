@@ -122,6 +122,13 @@ def make_project_sources(prev, unquant, cfg):
             return prev(self, sources)
         layer = self.qkvr
         weight = layer.weight
+        if weight.dim() == 2 and weight.stride() == (0, 0):
+            pico_pack = layer.__dict__.get("_pico12")
+            if pico_pack is None:
+                return prev(self, sources)
+            from inkling_pico12 import ops as pico_ops
+
+            weight = pico_ops.materialize(pico_pack)
         plan = self.__dict__.get("_inkling_prefill_qkvr_plan", False)
         if plan is False:
             plan = column_plan(list(self.split_sizes), weight.shape[0])
