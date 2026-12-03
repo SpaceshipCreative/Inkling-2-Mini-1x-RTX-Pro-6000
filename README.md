@@ -23,7 +23,7 @@ The upstream recipe targets DGX Spark (GB10, `sm_121`, ARM64, 128 GiB unified LP
      - **`inkling_kv12s` (PRs #2, #11, #17)**: Native SM120 CUDA split-KV decode/verify kernel (`KV12S_CUDA=1`, `KV12S_BLOCK_N=0`, **`2.07×` vs Triton** on 240K `qlen=8`, **`90.4%` GDDR7 peak**), **tail-wave PDL + `KV12S_SETTLE=batch` (`LaneGroup`, `2.86×` / `-567 µs/step`)** (PR #11), and **128-bit vectorized CUDA `k_kv12s_pack_sm120`** (`4.65×` vs Triton, `0` bit diffs, PR #17).
      - **`inkling_scodes` (PRs #3, #15)**: Double-buffered `smem_SFA` (`w13 c1/c4`: **`94.9% / 98.6%`**, `w2 c1/c4`: **`88.7% / 93.9%`**) + **fused SM120 decode MoE glue** (Split-K=6 `m16n8k16` router + parallel `T`-CTA exact `_route_topk` + 1-CTA bitmask sort + precomputed dual `w13`/`w2` CUTLASS descriptors eliminating `88×/step` launches + bank-conflict-free scale decode: `-158` to `-213 µs/step`, PR #15).
      - **`inkling_cert` (PR #4)**: Parallel `SC/RT/NV` prefetch + `MR=2` double-buffered `certwide` (`screen M=8`: **`90.1%` / `1.24×`**, `M=16`: **`1.54×`**, `0` bit diffs).
-     - **`inkling_vattn` (PRs #5, #16)**: Zero-barrier SM120 CUDA `combine_gate_sink` with **Warp-0 SMEM broadcast (`3.02–3.09×` vs Triton, `1.15–1.21×` vs v3 CUDA)** + **single-launch `m16n8k16` paired global `k_dynamic`/`v_dynamic` projection** (`2.56×` / `-51.2 µs/step` at `c4`, PR #16).
+     - **`inkling_vattn` (PRs #5, #16)**: Zero-barrier SM120 CUDA `combine_gate_sink` with **Warp-0 SMEM broadcast (`3.02–7.80×` vs Triton)** + **single-launch `m16n8k16` paired global `k_dynamic`/`v_dynamic` projection** (`2.56×` / `-51.2 µs/step` at `c4`, PR #16).
      - **`inkling_pfuse` / `inkling_phoist` (PRs #6, #13, #14)**: Bit-exact SM120 CUDA decode fusion across all 94 `resnorm`/`loop_mix`/`controller_down` + native `m16n8k16` `controller_mix` + 1-warp PDL `rms_norm` (PRs #6, #13), plus **L2-tiled `BM=64` prefill `k_mix3_bm64_chunk` + PDL `k_rms_norm_chunk3` + 1-pass `k_stats_dest_prefill` + single-read `resnorm`** (`~-228 ms` @ 117K / `~-471 ms` @ 240K, PR #14).
      - **`inkling_draftbytes` / `inkling_dfbytes` (PRs #7, #9, #20)**: Zero-shuffle SM120 `w8gemv` across **all 30/30 DFlash2 drafter linears** (`-125 µs/step`, `1.37×` @ `M=8`, `hot8 65K` **`94.1%`** GDDR7 peak, PRs #7 & #9) plus SM120 `w8gemv` in-place `out=` dispatch for opt-in `DFLASH_CTX8=1` (`1.51–1.78×` vs BF16, `5.24×` vs `b12x`, PR #20).
 
@@ -53,30 +53,30 @@ Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_
 
 Measured on the identical [`bench/ab_compare.py`](bench/ab_compare.py) prompt suite (`1eb24da` unmodified stock DSpark baseline vs `5ee30bd` SM120 v4 recipe with PRs #1–#20 merged, all medians from `ab_compare.py` JSON):
 
-| Metric | Stock Baseline (Original DSpark) | SM120 v3 (`639cae1`, PRs #1–#7) | SM120 v4 (`5ee30bd`, PRs #1–#20) | Delta vs Stock |
-|---|---:|---:|---:|---:|
-| **Global KV Capacity** | 524,288 tok | 1,048,576 tok (`24.28 GiB`) | **1,048,576 tok** (`24.28 GiB`) | **2.0×** |
-| **Target SWA KV** | 52,352 tok (`8.00 GiB`) | 52,352 tok (`8.00 GiB`) | **52,352 tok (`8.00 GiB`)** (`SWA_RATIO=0.05`) | 1.0× (`0.025` = `-4.0 GiB`) |
-| **Draft KV Pool** | `2.40 GiB` | `0.22 GiB` (`11,648` tok ring) | **`0.22 GiB`** (`11,648` tok ring) | **-2.18 GiB** |
-| **Prefill CUDA Graphs** | ON (`7.31 GiB` @ 8K) | ON (`7.64 GiB` @ 7936) | **ON (`7.64 GiB` @ 7936)** | 57 wave-aligned buckets |
-| **c1 Code (`T=0`, 256 tok)** | `236.9 tok/s` (`263.1` peak, 43 ms) | `339.7 tok/s` (`502.2` peak) | **`380.1 tok/s`** (**`427.7` peak**, 49 ms) | **+60.4% (1.60×; 1.63× peak)** |
-| **c1 Reasoning (`T=0.8`, 256 tok)** | `318.0 tok/s` (`324.0` peak, 52 ms) | `480.6 tok/s` (`497.1` peak) | **`528.3 tok/s`** (**`563.2` peak**, 47 ms) | **+66.1% (1.66×; 1.74× peak)** |
-| **c1 ~10K Cold Prefill** | `14,111 tok/s` (`0.718 s`) | `22,556 tok/s` (`0.449 s`) | **`23,365 tok/s`** (`0.434 s`; `24,246` peak) | **+65.6% (1.66×, -284 ms)** |
-| **c1 Decode After 10K** | `249.8 tok/s` | `308.3 tok/s` (`327.1` peak) | **`329.3 tok/s`** (**`372.9` peak**) | **+31.8% (1.32×; 1.49× peak)** |
-| **c4 Concurrent (`T=0`, 4×256)** | `556.9 agg tok/s` (`1.839 s`) | `675.2 agg tok/s` (`1.517 s`) | **`801.0 agg tok/s`** (**`1.278 s`**) | **+43.8% (1.44×, -561 ms)** |
+| Metric | Stock Baseline (Original DSpark) | SM120 v4 (`5ee30bd`, PRs #1–#20) | Delta vs Stock |
+|---|---:|---:|---:|
+| **Global KV Capacity** | 524,288 tok | **1,048,576 tok** (`24.28 GiB`) | **2.0×** |
+| **Target SWA KV** | 52,352 tok (`8.00 GiB`) | **52,352 tok (`8.00 GiB`)** (`SWA_RATIO=0.05`) | 1.0× (`0.025` = `-4.0 GiB`) |
+| **Draft KV Pool** | `2.40 GiB` | **`0.22 GiB`** (`11,648` tok ring) | **-2.18 GiB** |
+| **Prefill CUDA Graphs** | ON (`7.31 GiB` @ 8K) | **ON (`7.64 GiB` @ 7936)** | 57 wave-aligned buckets |
+| **c1 Code (`T=0`, 256 tok)** | `236.9 tok/s` (`263.1` peak, 43 ms) | **`380.1 tok/s`** (**`427.7` peak**, 49 ms) | **+60.4% (1.60×; 1.63× peak)** |
+| **c1 Reasoning (`T=0.8`, 256 tok)** | `318.0 tok/s` (`324.0` peak, 52 ms) | **`528.3 tok/s`** (**`563.2` peak**, 47 ms) | **+66.1% (1.66×; 1.74× peak)** |
+| **c1 ~10K Cold Prefill** | `14,111 tok/s` (`0.718 s`) | **`23,365 tok/s`** (`0.434 s`; `24,246` peak) | **+65.6% (1.66×, -284 ms)** |
+| **c1 Decode After 10K** | `249.8 tok/s` | **`329.3 tok/s`** (**`372.9` peak**) | **+31.8% (1.32×; 1.49× peak)** |
+| **c4 Concurrent (`T=0`, 4×256)** | `556.9 agg tok/s` (`1.839 s`) | **`801.0 agg tok/s`** (**`1.278 s`**) | **+43.8% (1.44×, -561 ms)** |
 
 ### Long-Context Cold Prefill & Decode vs Original Stock Baseline (280 W)
 
 Measured using [`bench/ab_compare.py`](bench/ab_compare.py) (`--needle-240k`, zero concurrent external requests) against the unmodified stock DSpark baseline (`1eb24da`):
 
-| Prompt | Stock Prefill (`1eb24da`) | SM120 v3 Prefill (`639cae1`) | SM120 v4 Prefill (`5ee30bd`) | Prefill Speedup vs Stock | SM120 v4 Decode (`5ee30bd`) |
-|---:|---:|---:|---:|---:|---:|
-| **14.7K** | `1.041 s` (`14,084 tok/s`) | `0.645 s` (`22,739 tok/s`) | **`0.587 s` (`24,980 tok/s`)** | **1.77× (+77.4%, -0.45 s)** | `351.0 tok/s` |
-| **29.3K** | `2.201 s` (`13,294 tok/s`) | `1.311 s` (`22,313 tok/s`) | **`1.186 s` (`24,661 tok/s`)** | **1.86× (+85.5%, -1.02 s)** | `321.3 tok/s` |
-| **58.5K** | `4.921 s` (`11,880 tok/s`) | `2.894 s` (`20,199 tok/s`) | **`2.614 s` (`22,363 tok/s`)** | **1.88× (+88.2%, -2.31 s)** | `316.4 tok/s` |
-| **116.9K** | `12.121 s` (`9,641 tok/s`) | `7.005 s` (`16,683 tok/s`) | **`6.359 s` (`18,378 tok/s`)** | **1.91× (+90.6%, -5.76 s)** | `271.1 tok/s` |
-| **239.5K** | `35.985 s` (`6,656 tok/s`) | `19.368 s` (`12,365 tok/s`) | **`18.406 s` (`13,012 tok/s`)** | **1.96× (+95.5%, -17.58 s)** | **`271.7 tok/s`** |
-| **238K Needle** | — | `19.379 s` — PASS (`238.9 tok/s`) | **`18.702 s` (`12,728 tok/s`) — PASS** | `ALPHA-10003-9472` | **`248.0–265.6 tok/s`** |
+| Prompt | Stock Prefill (`1eb24da`) | SM120 v4 Prefill (`5ee30bd`) | Prefill Speedup vs Stock | SM120 v4 Decode (`5ee30bd`) |
+|---:|---:|---:|---:|---:|
+| **14.7K** | `1.041 s` (`14,084 tok/s`) | **`0.587 s` (`24,980 tok/s`)** | **1.77× (+77.4%, -0.45 s)** | `351.0 tok/s` |
+| **29.3K** | `2.201 s` (`13,294 tok/s`) | **`1.186 s` (`24,661 tok/s`)** | **1.86× (+85.5%, -1.02 s)** | `321.3 tok/s` |
+| **58.5K** | `4.921 s` (`11,880 tok/s`) | **`2.614 s` (`22,363 tok/s`)** | **1.88× (+88.2%, -2.31 s)** | `316.4 tok/s` |
+| **116.9K** | `12.121 s` (`9,641 tok/s`) | **`6.359 s` (`18,378 tok/s`)** | **1.91× (+90.6%, -5.76 s)** | `271.1 tok/s` |
+| **239.5K** | `35.985 s` (`6,656 tok/s`) | **`18.406 s` (`13,012 tok/s`)** | **1.96× (+95.5%, -17.58 s)** | **`271.7 tok/s`** |
+| **238K Needle** | — | **`18.702 s` (`12,728 tok/s`) — PASS** | `ALPHA-10003-9472` | **`248.0–265.6 tok/s`** |
 
 ### Layer-by-Layer SM120 Kernel Scorecard (PRs #1–#20, Cold-L2 / Cold-DRAM)
 
@@ -92,7 +92,7 @@ Measured on RTX PRO 6000 Blackwell (`cuda:0`, sustained streaming GDDR7 ceiling 
 | `kv12s` Pack & Unpack (`pack_cuda`, `unpack_mxk_mxv`) | PR #17 | `63.5 µs` pack, `1,317 GB/s` unpack | **`4.65×`** pack / **`1.27–1.50×`** unpack | **`85%` DRAM** | `0` bit diffs |
 | Prefill `q/r` L2 Clip (48 layers) | PR #19 | `1,410 GB/s` cold / `4.5 TB/s` warm | **`1.25–1.48×`** warm (`-720` launches) | **`91%` DRAM** | `0` bit diffs (6/6) |
 | Global `kv12s` Decode & Settle (`240K`) | PRs #2, #11 | `499.8 µs` (`sp=64`) + batched settle | **`2.07×`** decode + **`2.86×`** settle (`-567 µs`) | **`90.4%` DRAM** | `0/0/0` bit diffs |
-| Attention `combine_gate_sink` | PRs #5, #16 | Warp-0 SMEM broadcast (`sp=64..128`) | **`3.02–7.80×`** vs Triton (`1.15–1.21×` vs v3) | Launch/L2 floor | `0` bit diffs |
+| Attention `combine_gate_sink` | PRs #5, #16 | Warp-0 SMEM broadcast (`sp=64..128`) | **`3.02–7.80×`** vs Triton | Launch/L2 floor | `0` bit diffs |
 | MoE NVFP4 `w13` / `w2` + Decode Glue | PRs #3, #15 | Double-buf `smem_SFA` + fused route/args | **`-158 to -213 µs/step`** (`-88` launches) | **`94.9–98.6%` (`w13`) / `88.7–93.9%` (`w2`)** | `0` bit diffs (`ScodesGroupGemm`) |
 | Prefill NVFP4 `FusedW2Combine` & SwiGLU Quant | PRs #8, #17 | Hoisted `noswap128` + 4B packed `x_scales` | **`-17.6% to -19.3%`** W2 (`~-80 ms` @ 117K) | **`88%` DRAM** (`1,358 GB/s` SwiGLU) | `0` bit diffs / `cos=1.0000000` |
 | Certified `lm_head` `screen` (`M=8 / 16`) | PR #4 | `158.7 / 170.1 µs` | **`1.24× / 1.54×`** | **`90.1%` DRAM** | `0` bit diffs |
