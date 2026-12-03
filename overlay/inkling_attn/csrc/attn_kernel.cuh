@@ -35,7 +35,7 @@ constexpr int kTCols = 16 + kBN; // staged bias columns a warp tile (79 used, +1
 constexpr int kTStride = 88;     // BF16 elements a staged row (bank-conflict check: <= 2-way)
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr float kLn2 = 0.6931471805599453094f;
-constexpr int tstage_bytes(int warps) { return warps * 16 * kTStride * 2; }
+constexpr int tstage_bytes(int warps) { return (warps == 8) ? 0 : (warps * 16 * kTStride * 2); }
 
 struct Params {
   const __nv_bfloat16* q;  // [T, H, 128]
@@ -175,10 +175,13 @@ template <bool kLocal, bool kPacked, int kW, bool kPackedKV = false, bool kGate 
 __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
   constexpr int kThr = kW * 32;
   constexpr int kBMw = 16 * kW;
+  constexpr bool kDblBuf = (kW == 8 && !kPackedKV);
+  constexpr bool kZeroSmemBias = (kW == 8);
+  constexpr int kBufs = kDblBuf ? 2 : 1;
   using namespace dev;
-  __shared__ __align__(128) __nv_bfloat16 sK[kBN * kD];
-  __shared__ __align__(128) __nv_bfloat16 sV[kBN * kD];
-  extern __shared__ __align__(16) __nv_bfloat16 sT[];  // kW * 16 * kTStride (dynamic)
+  __shared__ __align__(128) __nv_bfloat16 sK[kBufs][kBN * kD];
+  __shared__ __align__(128) __nv_bfloat16 sV[kBufs][kBN * kD];
+  extern __shared__ __align__(16) __nv_bfloat16 sT[];  // kW==4: 4 * 16 * kTStride; kW==8: 0 bytes
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, qd = lane & 3;
@@ -283,20 +286,48 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
     }
   };
 
-  __nv_bfloat16* tw = sT + warp * 16 * kTStride;
-  const int par = g & 1;  // odd rows are staged one column to the right so sheared reads are 4-byte aligned
+  __nv_bfloat16* tw = kZeroSmemBias ? nullptr : (sT + warp * 16 * kTStride);
+  const int par = g & 1;
   const __nv_bfloat16* proj = p.proj;
   const int ext = p.rel_extent;
+  const int bias_off0 = 7 + g - 2 * qd;
+  const int bias_off1 = bias_off0 - 1;
+  const int bias_src0 = (g << 2) | ((bias_off0 >> 1) & 3);
+  const int bias_src1 = (g << 2) | ((bias_off1 >> 1) & 3);
+  const bool bias_hi0 = (bias_off0 >= 8);
+  const bool bias_hi1 = (bias_off1 >= 8);
+  const bool bias_odd0 = (bias_off0 & 1) != 0;
+  const bool bias_odd1 = (bias_off1 & 1) != 0;
 
-  if (nb_hi > nb_lo) load_tile(sK, p.k, p.k_sp, p.k_ss, p.k_sh, nb_hi - 1, 0);
-  cp_commit();
-
-  for (int nb = nb_hi - 1; nb >= nb_lo; --nb) {
-    const int n0 = nb * kBN;
-    cp_wait_all();
-    __syncthreads();  // K(nb) visible; every warp is done with V(nb + 1)
-    load_tile(sV, p.v, p.v_sp, p.v_ss, p.v_sh, nb, 1);
+  if constexpr (kDblBuf) {
+    if (nb_hi > nb_lo) {
+      load_tile(sK[0], p.k, p.k_sp, p.k_ss, p.k_sh, nb_hi - 1, 0);
+      load_tile(sV[0], p.v, p.v_sp, p.v_ss, p.v_sh, nb_hi - 1, 1);
+    }
     cp_commit();
+  } else {
+    if (nb_hi > nb_lo) load_tile(sK[0], p.k, p.k_sp, p.k_ss, p.k_sh, nb_hi - 1, 0);
+    cp_commit();
+  }
+
+  for (int nb = nb_hi - 1, iter = 0; nb >= nb_lo; --nb, ++iter) {
+    const int n0 = nb * kBN;
+    const int buf = kDblBuf ? (iter & 1) : 0;
+    const int nbuf = kDblBuf ? (buf ^ 1) : 0;
+    __nv_bfloat16* curK = sK[buf];
+    __nv_bfloat16* curV = sV[buf];
+    cp_wait_all();
+    __syncthreads();  // K(nb) (and V(nb) if kDblBuf) visible; every warp is done with previous buffer
+    if constexpr (kDblBuf) {
+      if (nb - 1 >= nb_lo) {
+        load_tile(sK[nbuf], p.k, p.k_sp, p.k_ss, p.k_sh, nb - 1, 0);
+        load_tile(sV[nbuf], p.v, p.v_sp, p.v_ss, p.v_sh, nb - 1, 1);
+      }
+      cp_commit();
+    } else {
+      load_tile(sV[0], p.v, p.v_sp, p.v_ss, p.v_sh, nb, 1);
+      cp_commit();
+    }
 
     // this warp's rows see keys [pw0 - wl, pw0 + 15]
     const bool active = warp_rows && n0 <= pw0 + 15 && (!kLocal || n0 + kBN - 1 >= pw0 - wl);
@@ -309,7 +340,7 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
         const int k_row_base = 8 * (lane >> 4) + (lane & 7);
         const int k_ch_bit = (lane >> 3) & 1;
         uint32_t b0, b1, b2, b3, nb0, nb1, nb2, nb3;
-        ldsm_x4(b0, b1, b2, b3, smem_u32(sK + k_row_base * kD + ((k_ch_bit ^ (k_row_base & 7)) * 8)));
+        ldsm_x4(b0, b1, b2, b3, smem_u32(curK + k_row_base * kD + ((k_ch_bit ^ (k_row_base & 7)) * 8)));
 #pragma unroll
         for (int kk = 0; kk < 8; ++kk) {
 #pragma unroll
@@ -319,7 +350,7 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
             if (next_kk < 8) {
               const int nkey = 16 * next_np + k_row_base;
               const int nchunk = 2 * next_kk + k_ch_bit;
-              ldsm_x4(nb0, nb1, nb2, nb3, smem_u32(sK + nkey * kD + ((nchunk ^ (nkey & 7)) * 8)));
+              ldsm_x4(nb0, nb1, nb2, nb3, smem_u32(curK + nkey * kD + ((nchunk ^ (nkey & 7)) * 8)));
             }
             mma(s[2 * np], qa[kk], b0, b1);
             mma(s[2 * np + 1], qa[kk], b2, b3);
@@ -330,47 +361,106 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
       // relative bias: d(a, b) = pw0 + a - (n0 + b) = dbase + c, c = a + 63 - b in [0, 78]
       const int dbase = pw0 - n0 - (kBN - 1);
       const float scale_log2e = p.scale * kLog2e;
-      const bool has_bias = (dbase < ext);
+      // On sliding-window layers, ext == wl + 1 and active requires n0 + 63 >= pw0 - wl => dbase < ext always.
+      const bool has_bias = kLocal || (dbase < ext);
       if (has_bias) {
-        float t[10][4];
+        if constexpr (kZeroSmemBias) {
+          auto compute_rel_ct = [&](int ct, uint32_t& p_h0, uint32_t& p_h1) __attribute__((always_inline)) {
+            float t[4] = {0.f, 0.f, 0.f, 0.f};
+            const int d = dbase + 8 * ct + g;
+            const bool in = d >= 0 && d < ext;  // d < 0: masked (causal); d >= ext: bias 0
+            if constexpr (kPacked) {
+              const int row = in ? d : ext;  // the zero row
+              const uint2 w = __ldg(reinterpret_cast<const uint2*>(p.projp + static_cast<long long>(row) * kDRel) + qd);
+              mma(t, ra, w.x, w.y);
+            } else {
+              const __nv_bfloat16* pc = proj + (in ? d : 0);
+              const uint32_t k0 = in ? ld_u16(pc + (2 * qd) * ext) : 0u;
+              const uint32_t k1 = in ? ld_u16(pc + (2 * qd + 1) * ext) : 0u;
+              const uint32_t k8 = in ? ld_u16(pc + (2 * qd + 8) * ext) : 0u;
+              const uint32_t k9 = in ? ld_u16(pc + (2 * qd + 9) * ext) : 0u;
+              mma(t, ra, k0 | (k1 << 16), k8 | (k9 << 16));
+            }
+            const __nv_bfloat162 b0 = __floats2bfloat162_rn(t[0], t[1]);
+            const __nv_bfloat162 b1 = __floats2bfloat162_rn(t[2], t[3]);
+            p_h0 = *reinterpret_cast<const uint32_t*>(&b0);
+            p_h1 = *reinterpret_cast<const uint32_t*>(&b1);
+          };
+          uint32_t p0_0, p0_1, p1_0, p1_1, p2_0, p2_1;
+          compute_rel_ct(0, p0_0, p0_1);
+          compute_rel_ct(1, p1_0, p1_1);
 #pragma unroll
-        for (int ct = 0; ct < 10; ++ct) {
-          t[ct][0] = t[ct][1] = t[ct][2] = t[ct][3] = 0.f;
-          const int d = dbase + 8 * ct + g;
-          const bool in = d >= 0 && d < ext;  // d < 0: masked (causal); d >= ext: bias 0
-          if constexpr (kPacked) {
-            const int row = in ? d : ext;  // the zero row
-            const uint2 w = __ldg(reinterpret_cast<const uint2*>(p.projp + static_cast<long long>(row) * kDRel) + qd);
-            mma(t[ct], ra, w.x, w.y);
-          } else {
-            const __nv_bfloat16* pc = proj + (in ? d : 0);
-            const uint32_t k0 = in ? ld_u16(pc + (2 * qd) * ext) : 0u;
-            const uint32_t k1 = in ? ld_u16(pc + (2 * qd + 1) * ext) : 0u;
-            const uint32_t k8 = in ? ld_u16(pc + (2 * qd + 8) * ext) : 0u;
-            const uint32_t k9 = in ? ld_u16(pc + (2 * qd + 9) * ext) : 0u;
-            mma(t[ct], ra, k0 | (k1 << 16), k8 | (k9 << 16));
+          for (int k = 0; k < 8; ++k) {
+            compute_rel_ct(k + 2, p2_0, p2_1);
+            const int nt = 7 - k;
+            {
+              const uint32_t w0_l = __shfl_sync(0xffffffffu, p0_0, bias_src0);
+              const uint32_t w0_h = __shfl_sync(0xffffffffu, p1_0, bias_src0);
+              const uint32_t w1_l = __shfl_sync(0xffffffffu, p0_0, bias_src1);
+              const uint32_t w1_h = __shfl_sync(0xffffffffu, p1_0, bias_src1);
+              const uint32_t w0 = bias_hi0 ? w0_h : w0_l;
+              const uint32_t w1 = bias_hi1 ? w1_h : w1_l;
+              const float b_e0 = __uint_as_float(bias_odd0 ? (w0 & 0xffff0000u) : (w0 << 16));
+              const float b_e1 = __uint_as_float(bias_odd1 ? (w1 & 0xffff0000u) : (w1 << 16));
+              s[nt][0] = fmaf(s[nt][0], scale_log2e, b_e0 * kLog2e);
+              s[nt][1] = fmaf(s[nt][1], scale_log2e, b_e1 * kLog2e);
+            }
+            {
+              const uint32_t w0_l = __shfl_sync(0xffffffffu, p1_1, bias_src0);
+              const uint32_t w0_h = __shfl_sync(0xffffffffu, p2_1, bias_src0);
+              const uint32_t w1_l = __shfl_sync(0xffffffffu, p1_1, bias_src1);
+              const uint32_t w1_h = __shfl_sync(0xffffffffu, p2_1, bias_src1);
+              const uint32_t w0 = bias_hi0 ? w0_h : w0_l;
+              const uint32_t w1 = bias_hi1 ? w1_h : w1_l;
+              const float b_e0 = __uint_as_float(bias_odd0 ? (w0 & 0xffff0000u) : (w0 << 16));
+              const float b_e1 = __uint_as_float(bias_odd1 ? (w1 & 0xffff0000u) : (w1 << 16));
+              s[nt][2] = fmaf(s[nt][2], scale_log2e, b_e0 * kLog2e);
+              s[nt][3] = fmaf(s[nt][3], scale_log2e, b_e1 * kLog2e);
+            }
+            p0_0 = p1_0; p0_1 = p1_1;
+            p1_0 = p2_0; p1_1 = p2_1;
           }
-        }
+        } else {
+          float t[10][4];
 #pragma unroll
-        for (int ct = 0; ct < 10; ++ct) {
-          const int col = 8 * ct + 2 * qd + par;
-          tw[g * kTStride + col] = __float2bfloat16_rn(t[ct][0]);
-          tw[g * kTStride + col + 1] = __float2bfloat16_rn(t[ct][1]);
-          tw[(g + 8) * kTStride + col] = __float2bfloat16_rn(t[ct][2]);
-          tw[(g + 8) * kTStride + col + 1] = __float2bfloat16_rn(t[ct][3]);
-        }
-        __syncwarp();
+          for (int ct = 0; ct < 10; ++ct) {
+            t[ct][0] = t[ct][1] = t[ct][2] = t[ct][3] = 0.f;
+            const int d = dbase + 8 * ct + g;
+            const bool in = d >= 0 && d < ext;
+            if constexpr (kPacked) {
+              const int row = in ? d : ext;
+              const uint2 w = __ldg(reinterpret_cast<const uint2*>(p.projp + static_cast<long long>(row) * kDRel) + qd);
+              mma(t[ct], ra, w.x, w.y);
+            } else {
+              const __nv_bfloat16* pc = proj + (in ? d : 0);
+              const uint32_t k0 = in ? ld_u16(pc + (2 * qd) * ext) : 0u;
+              const uint32_t k1 = in ? ld_u16(pc + (2 * qd + 1) * ext) : 0u;
+              const uint32_t k8 = in ? ld_u16(pc + (2 * qd + 8) * ext) : 0u;
+              const uint32_t k9 = in ? ld_u16(pc + (2 * qd + 9) * ext) : 0u;
+              mma(t[ct], ra, k0 | (k1 << 16), k8 | (k9 << 16));
+            }
+          }
 #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
+          for (int ct = 0; ct < 10; ++ct) {
+            const int col = 8 * ct + 2 * qd + par;
+            tw[g * kTStride + col] = __float2bfloat16_rn(t[ct][0]);
+            tw[g * kTStride + col + 1] = __float2bfloat16_rn(t[ct][1]);
+            tw[(g + 8) * kTStride + col] = __float2bfloat16_rn(t[ct][2]);
+            tw[(g + 8) * kTStride + col + 1] = __float2bfloat16_rn(t[ct][3]);
+          }
+          __syncwarp();
 #pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            const int a = g + 8 * h;
-            const int s1 = a + (kBN - 2) - 8 * nt - 2 * qd + par;  // even
-            const uint32_t w = *reinterpret_cast<const uint32_t*>(tw + a * kTStride + s1);
-            const float b_e0 = __uint_as_float(w & 0xffff0000u);  // column c   -> key n0 + 8nt + 2qd
-            const float b_e1 = __uint_as_float(w << 16);          // column c-1 -> key n0 + 8nt + 2qd + 1
-            s[nt][2 * h] = fmaf(s[nt][2 * h], scale_log2e, b_e0 * kLog2e);
-            s[nt][2 * h + 1] = fmaf(s[nt][2 * h + 1], scale_log2e, b_e1 * kLog2e);
+          for (int nt = 0; nt < 8; ++nt) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+              const int a = g + 8 * h;
+              const int s1 = a + (kBN - 2) - 8 * nt - 2 * qd + par;  // even
+              const uint32_t w = *reinterpret_cast<const uint32_t*>(tw + a * kTStride + s1);
+              const float b_e0 = __uint_as_float(w & 0xffff0000u);
+              const float b_e1 = __uint_as_float(w << 16);
+              s[nt][2 * h] = fmaf(s[nt][2 * h], scale_log2e, b_e0 * kLog2e);
+              s[nt][2 * h + 1] = fmaf(s[nt][2 * h + 1], scale_log2e, b_e1 * kLog2e);
+            }
           }
         }
       }
@@ -456,10 +546,12 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
       }
     }
 
-    cp_wait_all();
-    __syncthreads();  // V(nb) visible; every warp is done with K(nb)
-    if (nb - 1 >= nb_lo) load_tile(sK, p.k, p.k_sp, p.k_ss, p.k_sh, nb - 1, 0);
-    cp_commit();
+    if constexpr (!kDblBuf) {
+      cp_wait_all();
+      __syncthreads();  // V(nb) visible; every warp is done with K(nb)
+      if (nb - 1 >= nb_lo) load_tile(sK[0], p.k, p.k_sp, p.k_ss, p.k_sh, nb - 1, 0);
+      cp_commit();
+    }
 
     if (active) {
       // O += P V (software-pipelined ldsm_x4_t + mma.sync for both global and sliding-window layers)
@@ -467,7 +559,7 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
       const int v_row_base = 8 * (i4 & 1) + (lane & 7);
       const int v_ch_bit = i4 >> 1;
       uint32_t v0, v1, v2, v3, nv0, nv1, nv2, nv3;
-      ldsm_x4_t(v0, v1, v2, v3, smem_u32(sV + v_row_base * kD + ((v_ch_bit ^ (v_row_base & 7)) * 8)));
+      ldsm_x4_t(v0, v1, v2, v3, smem_u32(curV + v_row_base * kD + ((v_ch_bit ^ (v_row_base & 7)) * 8)));
 #pragma unroll
       for (int kk = 0; kk < 4; ++kk) {
         uint32_t pa[4];
@@ -482,7 +574,7 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
           if (next_kk < 4) {
             const int nkey = 16 * next_kk + v_row_base;
             const int nchunk = 2 * next_dp + v_ch_bit;
-            ldsm_x4_t(nv0, nv1, nv2, nv3, smem_u32(sV + nkey * kD + ((nchunk ^ (nkey & 7)) * 8)));
+            ldsm_x4_t(nv0, nv1, nv2, nv3, smem_u32(curV + nkey * kD + ((nchunk ^ (nkey & 7)) * 8)));
           }
           mma(o[2 * dp], pa, v0, v1);
           mma(o[2 * dp + 1], pa, v2, v3);
@@ -500,7 +592,7 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
   __nv_bfloat16* wbuf = nullptr;
   if constexpr (kGate) {
     __syncthreads();
-    wbuf = (warp < 4 ? sK + warp * 16 * kD : sV + (warp - 4) * 16 * kD);
+    wbuf = (warp < 4 ? sK[0] + warp * 16 * kD : sV[0] + (warp - 4) * 16 * kD);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const int rr = 2 * i + (lane >> 4), cc = (lane & 15) * 8;
