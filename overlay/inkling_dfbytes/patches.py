@@ -163,21 +163,25 @@ def _mx8w_method_class(cls):
 
         def apply(self, layer, x, bias=None):
             sf = getattr(layer, "_idf_b12x_sf", None)
+            sm120_only = getattr(layer, "_idf_sm120_only", False)
             pack = getattr(layer, "_idb_w8", None)
             # the stock MXFP8 quantizer needs a contiguous, 16-byte aligned [rows, K] input; anything else falls back
-            if (sf is not None and pack is not None and bias is None and x.is_cuda and x.dtype == torch.bfloat16
-                    and x.dim() >= 1 and x.shape[-1] == pack.k and x.is_contiguous() and x.data_ptr() % 16 == 0):
+            if ((sf is not None or sm120_only) and pack is not None and bias is None and x.is_cuda
+                    and x.dtype == torch.bfloat16 and x.dim() >= 1 and x.shape[-1] == pack.k
+                    and x.is_contiguous() and x.data_ptr() % 16 == 0):
                 rows = x.numel() // x.shape[-1] if x.shape[-1] else 0
                 if 0 < rows <= STATE["mx8w_max_m"]:
-                    STATE["mx8w_calls"] += 1
                     from inkling_draftbytes import w8gemv
 
                     if w8gemv.sm120_eligible(pack, rows, x.device):
+                        STATE["mx8w_calls"] += 1
                         y = w8gemv.linear_sm120(x.reshape(rows, x.shape[-1]), pack, None)
                         if y is not None:
                             return y.view(*x.shape[:-1], pack.n)
-                    y = b12x_linear(x.reshape(rows, x.shape[-1]), pack.q, sf)
-                    return y.view(*x.shape[:-1], pack.n)
+                    if sf is not None:
+                        STATE["mx8w_calls"] += 1
+                        y = b12x_linear(x.reshape(rows, x.shape[-1]), pack.q, sf)
+                        return y.view(*x.shape[:-1], pack.n)
             return inner_apply(self, layer, x, bias)
 
         sub = type(f"Dfbytes{cls.__name__}", (cls,), {"apply": apply})
@@ -189,35 +193,45 @@ def prepare_mx8w(linears):
     import copy
 
     from flashinfer import block_scale_interleave
+    from inkling_draftbytes import w8gemv
+
+    first_dev = next((m._idb_w8.q.device for _, m in linears if getattr(m, "_idb_w8", None) is not None), None)
+    sm120_ready = False
+    if first_dev is not None and first_dev.type == "cuda":
+        sm120_ready = w8gemv.prepare_sm120(first_dev) is not None
 
     n = 0
+    n_sm120_only = 0
     extra = 0
     for _, module in linears:
         pack = getattr(module, "_idb_w8", None)
-        if pack is None or not b12x_eligible(pack):
+        if pack is None:
             continue
-        sf = block_scale_interleave(pack.scale.contiguous())
-        old = getattr(module, "_idf_b12x_sf", None)
-        if old is not None and old.shape == sf.shape and old.dtype == sf.dtype and old.device == sf.device:
-            old.copy_(sf)  # reload: keep the address captured draft graphs read (q is refreshed in place by mx8)
+        is_b12x = b12x_eligible(pack)
+        is_sm120 = sm120_ready and w8gemv.sm120_pack_eligible(pack)
+        if not is_b12x and not is_sm120:
+            continue
+        if is_b12x:
+            sf = block_scale_interleave(pack.scale.contiguous())
+            old = getattr(module, "_idf_b12x_sf", None)
+            if old is not None and old.shape == sf.shape and old.dtype == sf.dtype and old.device == sf.device:
+                old.copy_(sf)  # reload: keep the address captured draft graphs read (q is refreshed in place by mx8)
+            else:
+                module._idf_b12x_sf = sf
+            extra += sf.numel()
+            n += 1
         else:
-            module._idf_b12x_sf = sf
-        extra += sf.numel()
+            module._idf_sm120_only = True
+            n_sm120_only += 1
         if not type(module.quant_method).__name__.startswith("Dfbytes"):
             method = copy.copy(module.quant_method)
             method.__class__ = _mx8w_method_class(type(module.quant_method))
             module.quant_method = method
-        n += 1
-    if n == 0:
-        raise DfbytesFatal("inkling_dfbytes: mx8w found no b12x-eligible drafter linear")
-    STATE["mx8w_linears"] = n
-    first_dev = next((m._idb_w8.q.device for _, m in linears if getattr(m, "_idb_w8", None) is not None), None)
-    if first_dev is not None and first_dev.type == "cuda":
-        from inkling_draftbytes import w8gemv
-
-        w8gemv.prepare_sm120(first_dev)
-    _log(f"mx8w: {n} of {len(linears)} drafter linears on b12x/sm120 MXFP8 for rows 1..{STATE['mx8w_max_m']} "
-         f"(the rest keep mx8; +{extra / 1e6:.1f} MB swizzled scales)")
+    if n == 0 and n_sm120_only == 0:
+        raise DfbytesFatal("inkling_dfbytes: mx8w found no b12x/sm120-eligible drafter linear")
+    STATE["mx8w_linears"] = n + n_sm120_only
+    _log(f"mx8w: {n} b12x + {n_sm120_only} sm120-only of {len(linears)} drafter linears on MXFP8 for rows 1..{STATE['mx8w_max_m']} "
+         f"(+{extra / 1e6:.1f} MB swizzled scales)")
 
 
 def patch_dflash(mod):
