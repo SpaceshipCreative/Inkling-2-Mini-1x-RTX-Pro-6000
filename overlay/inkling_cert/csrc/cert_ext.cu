@@ -46,13 +46,15 @@ __global__ void __launch_bounds__(32 * kGroups) k_screen(const __nv_bfloat16* __
   if (*on == 0) return;  // not eligible: select computes every tile, lt / ht are not read
   __shared__ float red[kGroups][RB][kRowsCta];
   __shared__ float xg2[kGroups][RB];
+  __shared__ uint16_t sRT[kGroups][kRowsCta];
+  __shared__ float sNV[kRowsCta];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const bool live = g < M, live2 = kHi && g + 8 < M;
   // one 16-row tile per CTA (a persistent grid-stride variant with x loaded once measured 140-200 GB/s: the x
   // loads then precede the weight stream)
   const int cta = blockIdx.x, n_cta = cta * kRowsCta;
 
-  // weights first: 2 tiles x 3 steps, 12 bytes each per lane
+  // weights first: 2 tiles x 3 steps, 12 bytes each per lane, plus parallel SC/RT/NV prefetch so epilogue has 0 gmem!
   uint2 wn[2][kStepsPerGroup];
   uint32_t wh[2][kStepsPerGroup];
 #pragma unroll
@@ -65,30 +67,39 @@ __global__ void __launch_bounds__(32 * kGroups) k_screen(const __nv_bfloat16* __
       wh[i][u] = dsk::ldg_stream32(base + 256 + 4 * lane);
     }
   }
-  // activations: row g (and g + 8), the lane's 16 values of each step
+  uint32_t sc2[2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    sc2[i] = __ldg(reinterpret_cast<const uint32_t*>(SC + (size_t)warp * V + n_cta + 8 * i + 2 * t));
+  }
+  if (lane < kRowsCta) {
+    sRT[warp][lane] = __ldg(RT + (size_t)warp * V + n_cta + lane);
+    if (warp == 0) sNV[lane] = __ldg(NV + n_cta + lane);
+  }
+  // Stream x from L1 per step u (x is <= 73 KB total, 100% L1-resident), saving 32 regs/thread on RB=16!
   const int k0 = warp * kGroup + 16 * t;
-  uint4 xa[kStepsPerGroup][2], xb[kStepsPerGroup][2];
+  float sq = 0.f, sq2 = 0.f;
+  float c[2][4];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) c[i][0] = c[i][1] = c[i][2] = c[i][3] = 0.f;
 #pragma unroll
   for (int u = 0; u < kStepsPerGroup; ++u) {
     const __nv_bfloat16* xr = x + (size_t)(live ? g : 0) * kK + k0 + u * kStep;
-    xa[u][0] = live ? __ldg(reinterpret_cast<const uint4*>(xr)) : make_uint4(0, 0, 0, 0);
-    xa[u][1] = live ? __ldg(reinterpret_cast<const uint4*>(xr + 8)) : make_uint4(0, 0, 0, 0);
+    const uint4 xa0 = live ? __ldg(reinterpret_cast<const uint4*>(xr)) : make_uint4(0, 0, 0, 0);
+    const uint4 xa1 = live ? __ldg(reinterpret_cast<const uint4*>(xr + 8)) : make_uint4(0, 0, 0, 0);
+    uint4 xb0 = make_uint4(0, 0, 0, 0), xb1 = make_uint4(0, 0, 0, 0);
     if constexpr (kHi) {
       const __nv_bfloat16* xr2 = x + (size_t)(live2 ? g + 8 : 0) * kK + k0 + u * kStep;
-      xb[u][0] = live2 ? __ldg(reinterpret_cast<const uint4*>(xr2)) : make_uint4(0, 0, 0, 0);
-      xb[u][1] = live2 ? __ldg(reinterpret_cast<const uint4*>(xr2 + 8)) : make_uint4(0, 0, 0, 0);
-    } else {
-      xb[u][0] = xb[u][1] = make_uint4(0, 0, 0, 0);
+      xb0 = live2 ? __ldg(reinterpret_cast<const uint4*>(xr2)) : make_uint4(0, 0, 0, 0);
+      xb1 = live2 ? __ldg(reinterpret_cast<const uint4*>(xr2 + 8)) : make_uint4(0, 0, 0, 0);
     }
-  }
-  // ||x_g||^2 of this warp's group (sum of the lane's squares, then over the 4 lanes of a row)
-  float sq = 0.f, sq2 = 0.f;
-#pragma unroll
-  for (int u = 0; u < kStepsPerGroup; ++u)
+    // Accumulate ||x_g||^2 in exact same order as original (u=0..2, h=0..1, j=0..3) -> 100% bit-exact!
+    const uint4 xa_arr[2] = {xa0, xa1};
+    const uint4 xb_arr[2] = {xb0, xb1};
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
-      const uint32_t* a = &xa[u][h].x;
-      const uint32_t* b = &xb[u][h].x;
+      const uint32_t* a = &xa_arr[h].x;
+      const uint32_t* b = &xb_arr[h].x;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         const float a0 = dsk::bf16_lo(a[j]), a1 = dsk::bf16_hi(a[j]);
@@ -99,6 +110,20 @@ __global__ void __launch_bounds__(32 * kGroups) k_screen(const __nv_bfloat16* __
         }
       }
     }
+#pragma unroll
+    for (int j4 = 0; j4 < 4; ++j4) {
+      const uint4& av = (j4 < 2) ? xa0 : xa1;
+      const uint4& bv = (j4 < 2) ? xb0 : xb1;
+      const uint32_t a0 = (j4 & 1) ? av.z : av.x, a2 = (j4 & 1) ? av.w : av.y;
+      const uint32_t a1 = (j4 & 1) ? bv.z : bv.x, a3 = (j4 & 1) ? bv.w : bv.y;
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const uint32_t nib = (j4 < 2) ? wn[i][u].x : wn[i][u].y;
+        const uint32_t b0 = six_pair(nib, wh[i][u], 2 * j4), b1 = six_pair(nib, wh[i][u], 2 * j4 + 1);
+        dsk::mma_bf16(c[i], a0, a1, a2, a3, b0, b1);
+      }
+    }
+  }
   sq += __shfl_xor_sync(0xffffffffu, sq, 1);
   sq += __shfl_xor_sync(0xffffffffu, sq, 2);
   if constexpr (kHi) {
@@ -109,31 +134,10 @@ __global__ void __launch_bounds__(32 * kGroups) k_screen(const __nv_bfloat16* __
     if (g < RB) xg2[warp][g] = live ? sq : 0.f;
     if constexpr (kHi) xg2[warp][g + 8] = live2 ? sq2 : 0.f;
   }
-
-  float c[2][4];
-#pragma unroll
-  for (int i = 0; i < 2; ++i) c[i][0] = c[i][1] = c[i][2] = c[i][3] = 0.f;
-#pragma unroll
-  for (int u = 0; u < kStepsPerGroup; ++u)
-#pragma unroll
-    for (int j4 = 0; j4 < 4; ++j4) {
-      const uint4& av = xa[u][j4 >> 1];
-      const uint4& bv = xb[u][j4 >> 1];
-      const uint32_t a0 = (j4 & 1) ? av.z : av.x, a2 = (j4 & 1) ? av.w : av.y;
-      const uint32_t a1 = (j4 & 1) ? bv.z : bv.x, a3 = (j4 & 1) ? bv.w : bv.y;
-#pragma unroll
-      for (int i = 0; i < 2; ++i) {
-        const uint32_t nib = (j4 < 2) ? wn[i][u].x : wn[i][u].y;
-        const uint32_t b0 = six_pair(nib, wh[i][u], 2 * j4), b1 = six_pair(nib, wh[i][u], 2 * j4 + 1);
-        dsk::mma_bf16(c[i], a0, a1, a2, a3, b0, b1);
-      }
-    }
-  // group scale (fp16, [kGroups][V]) of the lane's two columns per tile, then the partials to shared memory
+  // group scale (fp16, prefetched above) of the lane's two columns per tile, then the partials to shared memory
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
-    const int n = n_cta + 8 * i + 2 * t;
-    const uint32_t s2 = __ldg(reinterpret_cast<const uint32_t*>(SC + (size_t)warp * V + n));
-    const float s0 = half_to_float_u16((uint16_t)(s2 & 0xFFFFu)), s1 = half_to_float_u16((uint16_t)(s2 >> 16));
+    const float s0 = half_to_float_u16((uint16_t)(sc2[i] & 0xFFFFu)), s1 = half_to_float_u16((uint16_t)(sc2[i] >> 16));
     const int r = 8 * i + 2 * t;
     if (g < RB) {
       red[warp][g][r] = c[i][0] * s0;
@@ -146,7 +150,7 @@ __global__ void __launch_bounds__(32 * kGroups) k_screen(const __nv_bfloat16* __
   }
   __syncthreads();
 
-  // epilogue: one thread per (row m, column r) of the CTA, m < RB
+  // epilogue: one thread per (row m, column r) of the CTA, m < RB (zero global reads — sRT and sNV are in SMEM!)
   const int e = threadIdx.x;
   if (e < RB * kRowsCta) {
     const int m = e / kRowsCta, r = e % kRowsCta, n = n_cta + r;
@@ -161,10 +165,10 @@ __global__ void __launch_bounds__(32 * kGroups) k_screen(const __nv_bfloat16* __
       // >= ||x_g||: fp32 sum of 192 squares (relative error < 2^-16 after sqrt), sqrt rounding, and squares that
       // underflow (each < 2^-126 is at worst lost: 192 * 2^-126 < 2^-116, sqrt < 2^-58)
       const float xg = sqrtf(q2) * kInfl + kXAbs;
-      b = fmaf(half_to_float_u16(__ldg(RT + (size_t)w * V + n)), xg, b);
+      b = fmaf(half_to_float_u16(sRT[w][r]), xg, b);
     }
     const float xn = sqrtf(xx) * kInfl + 4.f * kXAbs;
-    b = (b * kInfl + cn * __ldg(NV + n) * xn) * kInfl;
+    b = (b * kInfl + cn * sNV[r] * xn) * kInfl;
     const float slop = (fabsf(s) + b) * (1.0f / 1048576.0f) + 1e-30f;
     float lo = s - b - slop, hi = s + b + slop;
     const bool real = m < M && n < v_real;
@@ -405,6 +409,7 @@ void prepare_screen_wide() {
 
 void prepare_certwide(int64_t device) {
   const c10::cuda::CUDAGuard guard((c10::DeviceIndex)device);
+  prepare_screen_wide<2, 3>();
   prepare_screen_wide<4, 3>();
   prepare_screen_wide<8, 3>();
   prepare_screen_wide<12, 2>();
@@ -414,6 +419,7 @@ void prepare_certwide(int64_t device) {
 template <typename Fn>
 auto dispatch_screen_wide(int M, bool three_stages, Fn launch) {
   using Three = std::integral_constant<int, 3>;
+  if (M <= 32) return launch(std::integral_constant<int, 2>{}, Three{});
   if (M <= 64) return launch(std::integral_constant<int, 4>{}, Three{});
   if (M <= 128) return launch(std::integral_constant<int, 8>{}, Three{});
   if (three_stages) return launch(std::integral_constant<int, 12>{}, Three{});
