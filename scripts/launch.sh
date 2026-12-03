@@ -25,19 +25,34 @@ PORT="${PORT:-30000}"
 RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
 GPU_DEVICE="${GPU_DEVICE:-all}"
 
-# Memory & concurrency defaults:
-# - Default KV stack: KV12S_FORMAT=kv8m (per-32 MXFP8 global KV, 16,904 B/tok) + DROP_DUP_WEIGHTS=1
-#   (+3.29 GiB bit-exact weight VRAM reclaimed) + SWA_KV_FP8=1 (MXFP8 SWA, 84,480 B/tok) + uncapped
-#   MAX_TOTAL_TOKENS="" (auto-sizes from MEM_FRACTION).
-# - On a dedicated 96 GiB RTX PRO 6000 (MEM_FRACTION=0.86): ~2.5M global KV tokens + ~125K SWA tokens.
-# - On a shared 96 GiB RTX PRO 6000 (~13 GiB co-resident models): set MEM_FRACTION=0.76 -> ~1.93M global
-#   + ~96.5K SWA tokens while leaving ~10.3 GiB free VRAM headroom.
-# - Optional Host DDR5 offload: set HICACHE_SIZE=24 (GB) for async PCIe DMA offload of kv8m + MXFP8 SWA
-#   + Mamba state into pinned system RAM (+1.1M+ additional cached tokens).
+# KV cache mode preset (individual env vars below still override any preset field):
+#   mxfp8  (default)  — MXFP8 KV stack: kv8m global (16,904 B/tok) + MXFP8 SWA (84,480 B/tok) +
+#                       DROP_DUP_WEIGHTS=1 (+3.29 GiB bit-exact) + uncapped MAX_TOTAL_TOKENS=""
+#                       (~1.93M global + 96.5K SWA @ MEM_FRACTION=0.76 shared; ~2.5M+ @ 0.86 dedicated)
+#   bf16   (SM120 v4) — lossless BF16-exact KV stack: kv12s global (24,864 B/tok) + BF16 SWA (163,840 B/tok) +
+#                       DROP_DUP_WEIGHTS=0 + MAX_TOTAL_TOKENS=1048576 (exact v4 recipe)
+#   kv8k4v (opt-in)   — ultra-capacity asymmetric K=MXFP8 / V=INT4 global (13,576 B/tok) + MXFP8 SWA + DROP_DUP_WEIGHTS=1
+# Optional Host DDR5 offload (works with mxfp8 and kv8k4v): set HICACHE_SIZE=24 (GB) for async PCIe DMA offload.
+KV_CACHE_MODE="${KV_CACHE_MODE:-mxfp8}"
+case "$KV_CACHE_MODE" in
+  mxfp8)
+    _DEF_KV_FMT="kv8m"; _DEF_SWA_FP8="1"; _DEF_DROP_DUP="1"; _DEF_MAX_TOK=""
+    ;;
+  bf16|v4)
+    _DEF_KV_FMT="kv12s"; _DEF_SWA_FP8="0"; _DEF_DROP_DUP="0"; _DEF_MAX_TOK="1048576"
+    ;;
+  kv8k4v)
+    _DEF_KV_FMT="kv8k4v"; _DEF_SWA_FP8="1"; _DEF_DROP_DUP="1"; _DEF_MAX_TOK=""
+    ;;
+  *)
+    echo "Unknown KV_CACHE_MODE: $KV_CACHE_MODE (expected: mxfp8, bf16, or kv8k4v)" >&2; exit 1
+    ;;
+esac
+
 MEM_FRACTION="${MEM_FRACTION:-0.86}"
-MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS-}"
+MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS-$_DEF_MAX_TOK}"
 CONTEXT_LENGTH="${CONTEXT_LENGTH:-524288}"
-SWA_RATIO="${SWA_RATIO:-0.05}"  # ~96K SWA tokens at 1.93M global (~7.6 GiB in MXFP8); avoids multi-session SWA eviction
+SWA_RATIO="${SWA_RATIO:-0.05}"  # ~96K SWA tokens at 1.93M global (~7.6 GiB MXFP8) or 52K at 1M (~8.0 GiB BF16)
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-8}"  # 8 concurrent agents (~0.40 GiB / 20,864 tok DFlash2 draft KV ring vs 0.22 GiB @ 4; VATTN + inkernel bias armed for c5-c8)
 MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-512}"
 # 7936 = 62 * 128 aligns all four major prefill subsystems (global attention 1488 CTAs = 7.91 waves,
@@ -47,12 +62,12 @@ MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-7936}"
 PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-4 8 12 16 20 24 28 32 48 64 80 96 112 128 144 160 176 192 208 224 240 256 288 320 352 384 416 448 480 512 576 640 704 768 832 896 960 1024 1280 1536 1792 2048 2304 2560 2816 3072 3328 3584 3968 4608 5120 5632 6144 6656 7168 7680 7936}"
 MAX_JOBS="${MAX_JOBS:-8}"
 # Upstream v2.9.5-v2.9.8 + SM120 v2 kernel & calibration knobs (override any env var to A/B test):
-KV12S_FORMAT="${KV12S_FORMAT:-kv8m}"               # kv8m (default, per-32 MXFP8 16,904 B/tok), kv12s (lossless 24,864 B/tok), kv8k4v (K=MXFP8 V=asym-u4 13,576 B/tok)
+KV12S_FORMAT="${KV12S_FORMAT:-$_DEF_KV_FMT}"        # kv8m (mxfp8 default), kv12s (bf16/v4 lossless), kv8k4v (K=MXFP8 V=asym-u4)
 KV12S_OVERFLOW_HEADS="${KV12S_OVERFLOW_HEADS:-}"    # empty = auto (2048 for kv12s, 1 for kv8m/kv8k4v)
 KV12S_FALLBACK_PAGES="${KV12S_FALLBACK_PAGES:-}"    # empty = auto (64 for kv12s, 0 for kv8m/kv8k4v)
-DROP_DUP_WEIGHTS="${DROP_DUP_WEIGHTS:-1}"          # 1 = free duplicate raw BF16 (qkvr/wo_ud/lm_head) & raw scodes scales (+3.29 GiB bit-exact VRAM reclaimed)
-SWA_KV_FP8="${SWA_KV_FP8:-1}"                      # 1 = page-major per-32 UE8M0 MXFP8 target SWA KV pool (84,480 B/tok vs 163,840 B BF16 -> 1.94x smaller)
-HICACHE_SIZE="${HICACHE_SIZE:-0}"                  # >0 (GB, e.g. 24) = enable SGLang HiCache pinned DDR5 offload for kv8m/kv8k4v + MXFP8 SWA + Mamba
+DROP_DUP_WEIGHTS="${DROP_DUP_WEIGHTS:-$_DEF_DROP_DUP}"  # 1 = free duplicate raw BF16 (qkvr/wo_ud/lm_head) & raw scodes scales (+3.29 GiB bit-exact)
+SWA_KV_FP8="${SWA_KV_FP8:-$_DEF_SWA_FP8}"           # 1 = page-major per-32 UE8M0 MXFP8 target SWA KV pool (84,480 B/tok vs 163,840 B BF16)
+HICACHE_SIZE="${HICACHE_SIZE:-0}"                   # >0 (GB, e.g. 24) = opt-in SGLang HiCache pinned DDR5 offload (mxfp8/kv8k4v only; disabled by default)
 HICACHE_WRITE_POLICY="${HICACHE_WRITE_POLICY:-write_through}"  # write_through | write_through_selective | write_back
 KV12S_SETTLE="${KV12S_SETTLE:-batch}"              # batch (LaneGroup: 3 launches vs 24, -567us/step, bit-exact), shared, or 0
 KV12S_INKERNEL_BIAS="${KV12S_INKERNEL_BIAS:-1}"    # 1 = in-kernel rel_bias in global kv12s verify at c5+ (zero cost at c1-c4 when VATTN_BIAS_MIN_TOKENS=33)

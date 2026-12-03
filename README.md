@@ -126,7 +126,15 @@ MODEL_DIR=/opt/models/Inkling-2-Mini DFLASH2_DIR=/opt/models/Inkling-2-Mini-DFla
 
 ```bash
 chmod +x scripts/launch.sh
+
+# Default: MXFP8 KV cache option (kv8m + MXFP8 SWA + DROP_DUP_WEIGHTS=1, ~1.93M–2.5M global KV)
 ./scripts/launch.sh
+
+# Classic SM120 v4 lossless BF16 KV cache option (kv12s + BF16 SWA, 1.04M global KV)
+KV_CACHE_MODE=bf16 ./scripts/launch.sh
+
+# Optional: enable pinned Host-DDR5 HiCache offload (+1.10M extra global KV + 55K SWA)
+HICACHE_SIZE=24 ./scripts/launch.sh
 ```
 
 First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `inkling_scodes`, `inkling_pico12`, `inkling_wide`, `inkling_cert`, and `w8gemv` compile for `sm_120a`/`sm_120f` into `CACHE_DIR` (`~/.cache/inkling2-mini` by default). Every subsequent restart reuses the cached `.so` files in <1 s.
@@ -135,13 +143,17 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 
 | Env Var | Default | Notes |
 |---|---:|---|
+| `KV_CACHE_MODE` | `mxfp8` | KV preset: `mxfp8` (`kv8m` + `SWA_KV_FP8=1` + `DROP_DUP_WEIGHTS=1`, uncapped — **1.84×** GPU KV), `bf16` (exact **SM120 v4** lossless `kv12s` + BF16 SWA, `1,048,576` cap), or `kv8k4v` (opt-in K=MXFP8 / V=INT4 max capacity) |
+| `DROP_DUP_WEIGHTS` | `1` (`mxfp8`) / `0` (`bf16`) | Bit-exact removal of duplicate raw BF16 (`qkvr`/`wo_ud`/`lm_head`) & raw `scodes` scales (**+3.29 GiB** VRAM reclaimed) |
+| `SWA_KV_FP8` | `1` (`mxfp8`) / `0` (`bf16`) | Page-major per-32 UE8M0 MXFP8 target SWA KV (`84,480 B/tok` vs `163,840 B/tok` BF16 = **1.94×** smaller) |
+| `HICACHE_SIZE` | `0` (disabled) | Opt-in pinned Host-DDR5 HiCache size in GB (e.g. `24` adds **+1.10M** global + **+54.9K** SWA tokens over async PCIe DMA on `mxfp8`/`kv8k4v`) |
 | `HOST` / `PORT` | `127.0.0.1` / `30000` | Bind address and port on the host |
 | `MODEL_DIR` | `~/models/Inkling-2-Mini` | Target checkpoint path |
 | `DFLASH2_DIR` | `~/models/Inkling-2-Mini-DFlash2` | DFlash2 drafter path |
 | `CACHE_DIR` | `~/.cache/inkling2-mini` | Persistent JIT cache for compiled `sm_120` extensions |
 | `MAX_RUNNING_REQUESTS` | `8` | 8 concurrent agents (~0.40 GiB / `20,864` tok DFlash2 draft KV ring + `16` tail snapshots; `INKLING_VATTN=1` & `KV12S_INKERNEL_BIAS=1` armed for `c5–c8`) |
-| `MAX_TOTAL_TOKENS` | `1048576` | Sized for shared-GPU use (~67 GiB). On a dedicated 96 GiB card, unset (`""`) or raise to `1800000+` |
-| `MEM_FRACTION` | `0.86` | Raise to `0.88` on a dedicated card |
+| `MAX_TOTAL_TOKENS` | `""` (`mxfp8`) / `1048576` (`bf16`) | Empty auto-fills from `MEM_FRACTION` (`1.93M` @ `0.76` shared, `~2.5M` @ `0.86` dedicated in `mxfp8`) |
+| `MEM_FRACTION` | `0.86` | Use `0.76` on a shared GPU (~13 GiB co-resident models) or `0.86–0.88` on a dedicated 96 GiB card |
 | `CONTEXT_LENGTH` | `524288` | Max per-request context (`KV12S_BF16_SCRATCH=auto` elides the ~2.03 GiB BF16 prefix scratch when direct MXFP8 covers `>= 128` tok) |
 | `MAX_PREFILL_TOKENS` | `7936` | `62 × 128` wave-aligned to RTX PRO 6000's 188 SMs |
 | `SWA_RATIO` | `0.05` | 52K SWA tokens at 1M global tokens (~8 GiB); avoids multi-session SWA eviction (set `0.025` if VRAM-tight) |
