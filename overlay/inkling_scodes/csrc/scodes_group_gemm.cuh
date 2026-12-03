@@ -36,33 +36,62 @@ __host__ __device__ __forceinline__ constexpr T* safe_inc_ptr(T* ptr, size_t off
   return ptr + offset / adjustment;
 }
 
-// FlashInfer's compute_sm120_cutlass_nvfp4_group_gemm_args, SwapAB branch (weights are the kernel's A operand).
+template <typename ProblemShape, typename StrideA, typename StrideB, typename StrideD, typename LayoutSFA,
+          typename LayoutSFB, typename ElementA, typename ElementB, typename ElementSFA, typename ElementSFB,
+          typename ElementD>
+struct ScodesDescPtrs {
+  typename ProblemShape::UnderlyingProblemShape* problem_sizes;
+  const ElementA** A_ptr;
+  const ElementB** B_ptr;
+  ElementD** D_ptr;
+  const ElementSFA** SFA_ptr;
+  const ElementSFB** SFB_ptr;
+  StrideA* stride_A;
+  StrideB* stride_B;
+  StrideD* stride_D;
+  LayoutSFA* layout_SFA;
+  LayoutSFB* layout_SFB;
+};
+
+template <typename ProblemShape, typename StrideA, typename StrideB, typename StrideD, typename LayoutSFA,
+          typename LayoutSFB, typename ElementA, typename ElementB, typename ElementSFA, typename ElementSFB,
+          typename ElementD>
+inline ScodesDescPtrs<ProblemShape, StrideA, StrideB, StrideD, LayoutSFA, LayoutSFB, ElementA, ElementB, ElementSFA,
+                      ElementSFB, ElementD>
+scodes_alloc_descs(void* int_buffer, size_t int_buffer_bytes, int num_groups) {
+  flashinfer::AlignedAllocator allocator(int_buffer, int_buffer_bytes);
+  ScodesDescPtrs<ProblemShape, StrideA, StrideB, StrideD, LayoutSFA, LayoutSFB, ElementA, ElementB, ElementSFA,
+                 ElementSFB, ElementD>
+      p{};
+  p.problem_sizes = allocator.aligned_alloc<typename ProblemShape::UnderlyingProblemShape>(
+      num_groups * sizeof(typename ProblemShape::UnderlyingProblemShape), 16, "scodes_problem_sizes");
+  p.A_ptr = allocator.aligned_alloc<const ElementA*>(num_groups * sizeof(const ElementA*), 16, "scodes_A_ptr");
+  p.B_ptr = allocator.aligned_alloc<const ElementB*>(num_groups * sizeof(const ElementB*), 16, "scodes_B_ptr");
+  p.D_ptr = allocator.aligned_alloc<ElementD*>(num_groups * sizeof(ElementD*), 16, "scodes_D_ptr");
+  p.SFA_ptr = allocator.aligned_alloc<const ElementSFA*>(num_groups * sizeof(const ElementSFA*), 16, "scodes_SFA_ptr");
+  p.SFB_ptr = allocator.aligned_alloc<const ElementSFB*>(num_groups * sizeof(const ElementSFB*), 16, "scodes_SFB_ptr");
+  p.stride_A = allocator.aligned_alloc<StrideA>(num_groups * sizeof(StrideA), 16, "scodes_stride_A");
+  p.stride_B = allocator.aligned_alloc<StrideB>(num_groups * sizeof(StrideB), 16, "scodes_stride_B");
+  p.stride_D = allocator.aligned_alloc<StrideD>(num_groups * sizeof(StrideD), 16, "scodes_stride_D");
+  p.layout_SFA = allocator.aligned_alloc<LayoutSFA>(num_groups * sizeof(LayoutSFA), 16, "scodes_layout_SFA");
+  p.layout_SFB = allocator.aligned_alloc<LayoutSFB>(num_groups * sizeof(LayoutSFB), 16, "scodes_layout_SFB");
+  return p;
+}
+
 template <int ScaleGranularity, typename ScaleConfig, typename ElementA, typename ElementB, typename ElementSFA,
           typename ElementSFB, typename ElementD, typename ProblemShape, typename StrideA, typename StrideB,
-          typename StrideD, typename LayoutSFA, typename LayoutSFB>
-__global__ void scodes_group_gemm_args(ElementA* A, ElementB* B, ElementSFA* SFA, ElementSFB* SFB, ElementD* D,
-                                       int* m_indptr, int n, int k, int num_groups, ProblemShape* problem_sizes,
-                                       const ElementA** A_ptr, const ElementB** B_ptr, const ElementSFA** SFA_ptr,
-                                       const ElementSFB** SFB_ptr, ElementD** D_ptr, StrideA* stride_A,
-                                       StrideB* stride_B, StrideD* stride_D, LayoutSFA* layout_SFA,
-                                       LayoutSFB* layout_SFB) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= num_groups) {
-    return;
-  }
+          typename StrideD, typename LayoutSFB>
+__device__ __forceinline__ void scodes_fill_expert_desc(
+    int i, int m_offset, size_t m, ElementA* A, ElementB* B, ElementSFA* SFA, ElementSFB* SFB, ElementD* D, int n,
+    int k, ProblemShape* problem_sizes, const ElementA** A_ptr, const ElementB** B_ptr, const ElementSFA** SFA_ptr,
+    const ElementSFB** SFB_ptr, ElementD** D_ptr, StrideA* stride_A, StrideB* stride_B, StrideD* stride_D,
+    LayoutSFB* layout_SFB) {
   constexpr size_t alignment_swizzled_mn = 128;
   constexpr size_t alignment_swizzled_k = static_cast<size_t>(ScaleGranularity) * 4;
   size_t sf_n = (static_cast<size_t>(n) + alignment_swizzled_mn - 1) / alignment_swizzled_mn * alignment_swizzled_mn;
   size_t swizzled_k =
       (static_cast<size_t>(k) + alignment_swizzled_k - 1) / alignment_swizzled_k * alignment_swizzled_k;
   size_t sf_k = swizzled_k / static_cast<size_t>(ScaleGranularity);
-#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.wait;");
-  asm volatile("griddepcontrol.launch_dependents;");
-#endif
-  int m_offset = m_indptr[i];
-  int m_offset_next = m_indptr[i + 1];
-  size_t m = static_cast<size_t>(m_offset_next) - static_cast<size_t>(m_offset);
   size_t sf_m_offset =
       (static_cast<size_t>(m_offset) + static_cast<size_t>(i) * (alignment_swizzled_mn - 1)) /
       alignment_swizzled_mn * alignment_swizzled_mn;
@@ -81,11 +110,37 @@ __global__ void scodes_group_gemm_args(ElementA* A, ElementB* B, ElementSFA* SFA
   SFB_ptr[i] = safe_inc_ptr(SFB, sf_m_offset * sf_k);
 }
 
+// FlashInfer's compute_sm120_cutlass_nvfp4_group_gemm_args, SwapAB branch (weights are the kernel's A operand).
+template <int ScaleGranularity, typename ScaleConfig, typename ElementA, typename ElementB, typename ElementSFA,
+          typename ElementSFB, typename ElementD, typename ProblemShape, typename StrideA, typename StrideB,
+          typename StrideD, typename LayoutSFA, typename LayoutSFB>
+__global__ void scodes_group_gemm_args(ElementA* A, ElementB* B, ElementSFA* SFA, ElementSFB* SFB, ElementD* D,
+                                       int* m_indptr, int n, int k, int num_groups, ProblemShape* problem_sizes,
+                                       const ElementA** A_ptr, const ElementB** B_ptr, const ElementSFA** SFA_ptr,
+                                       const ElementSFB** SFB_ptr, ElementD** D_ptr, StrideA* stride_A,
+                                       StrideB* stride_B, StrideD* stride_D, LayoutSFA* layout_SFA,
+                                       LayoutSFB* layout_SFB) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= num_groups) {
+    return;
+  }
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.wait;");
+  asm volatile("griddepcontrol.launch_dependents;");
+#endif
+  int m_offset = m_indptr[i];
+  int m_offset_next = m_indptr[i + 1];
+  size_t m = static_cast<size_t>(m_offset_next) - static_cast<size_t>(m_offset);
+  scodes_fill_expert_desc<ScaleGranularity, ScaleConfig>(
+      i, m_offset, m, A, B, SFA, SFB, D, n, k, problem_sizes, A_ptr, B_ptr, SFA_ptr, SFB_ptr, D_ptr, stride_A,
+      stride_B, stride_D, layout_SFB);
+}
+
 
 
 template <int TileN, int TileK>
-cudaError_t ScodesGroupGemm(ScodesArgs const& a) {
-  constexpr int TileM = 128;
+struct ScodesGemmTypes {
+  static constexpr int TileM = 128;
   using DTypeIn = cutlass::float_e2m1_t;
   using ElementA = DTypeIn;
   using ElementB = DTypeIn;
@@ -94,15 +149,9 @@ cudaError_t ScodesGroupGemm(ScodesArgs const& a) {
   using ElementD = cutlass::bfloat16_t;
   using ElementC = void;
   using LayoutC = void;
-  constexpr int AlignmentA = 128 / cutlass::sizeof_bits<ElementA>::value;
-  constexpr int AlignmentB = 128 / cutlass::sizeof_bits<ElementB>::value;
-  constexpr int AlignmentD = 128 / cutlass::sizeof_bits<ElementD>::value;
-  if (a.num_groups == 0) {
-    return cudaSuccess;
-  }
-  if (a.k % std::max(AlignmentA, AlignmentB) != 0 || a.n % AlignmentD != 0 || a.k % 128 != 0 || a.n % 128 != 0) {
-    return cudaErrorInvalidValue;
-  }
+  static constexpr int AlignmentA = 128 / cutlass::sizeof_bits<ElementA>::value;
+  static constexpr int AlignmentB = 128 / cutlass::sizeof_bits<ElementB>::value;
+  static constexpr int AlignmentD = 128 / cutlass::sizeof_bits<ElementD>::value;
   using ElementAccumulator = float;
   using ElementCompute = float;
   using ElementAMainloop = cutlass::nv_float4_t<ElementA>;
@@ -127,8 +176,6 @@ cudaError_t ScodesGroupGemm(ScodesArgs const& a) {
       MainloopSchedule>::CollectiveOp;
   using CollectiveMainloop = typename WithScodes<StockMainloop>::type;
   using GemmKernel = cutlass::gemm::kernel::GemmUniversal<ProblemShape, CollectiveMainloop, CollectiveEpilogue, void>;
-  static_assert(GemmKernel::SharedStorageSize <= 99 * 1024,
-                "scodes kernel shared memory must fit within SM120 99 KiB limit without losing stages");
   using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
   using StrideA = typename Gemm::GemmKernel::InternalStrideA;
   using StrideB = typename Gemm::GemmKernel::InternalStrideB;
@@ -136,52 +183,81 @@ cudaError_t ScodesGroupGemm(ScodesArgs const& a) {
   using ScaleConfig = typename Gemm::GemmKernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
   using LayoutSFA = typename Gemm::GemmKernel::CollectiveMainloop::InternalLayoutSFA;
   using LayoutSFB = typename Gemm::GemmKernel::CollectiveMainloop::InternalLayoutSFB;
-  constexpr int ScaleGranularity = Gemm::GemmKernel::CollectiveMainloop::TiledMma::SFVecSize;
+  static constexpr int ScaleGranularity = Gemm::GemmKernel::CollectiveMainloop::TiledMma::SFVecSize;
+};
+
+using ScodesCanonicalTypes = ScodesGemmTypes<32, 128>;
+
+template <int TileN, int TileK>
+cudaError_t ScodesGroupGemm(ScodesArgs const& a) {
+  using T = ScodesGemmTypes<TileN, TileK>;
+  using ElementA = typename T::ElementA;
+  using ElementB = typename T::ElementB;
+  using ElementSFA = typename T::ElementSFA;
+  using ElementSFB = typename T::ElementSFB;
+  using ElementD = typename T::ElementD;
+  constexpr int AlignmentA = T::AlignmentA;
+  constexpr int AlignmentB = T::AlignmentB;
+  constexpr int AlignmentD = T::AlignmentD;
+  if (a.num_groups == 0) {
+    return cudaSuccess;
+  }
+  if (a.k % std::max(AlignmentA, AlignmentB) != 0 || a.n % AlignmentD != 0 || a.k % 128 != 0 || a.n % 128 != 0) {
+    return cudaErrorInvalidValue;
+  }
+  using ProblemShape = typename T::ProblemShape;
+  using GemmKernel = typename T::GemmKernel;
+  static_assert(GemmKernel::SharedStorageSize <= 99 * 1024,
+                "scodes kernel shared memory must fit within SM120 99 KiB limit without losing stages");
+  using Gemm = typename T::Gemm;
+  using StrideA = typename T::StrideA;
+  using StrideB = typename T::StrideB;
+  using StrideD = typename T::StrideD;
+  using ScaleConfig = typename T::ScaleConfig;
+  using LayoutSFA = typename T::LayoutSFA;
+  using LayoutSFB = typename T::LayoutSFB;
+  constexpr int ScaleGranularity = T::ScaleGranularity;
   static_assert(ScaleGranularity == 16, "NVFP4 scale granularity must be 16");
+  static_assert(std::is_same_v<StrideA, ScodesCanonicalTypes::StrideA> &&
+                std::is_same_v<StrideB, ScodesCanonicalTypes::StrideB> &&
+                std::is_same_v<StrideD, ScodesCanonicalTypes::StrideD> &&
+                std::is_same_v<LayoutSFA, ScodesCanonicalTypes::LayoutSFA> &&
+                std::is_same_v<LayoutSFB, ScodesCanonicalTypes::LayoutSFB> &&
+                std::is_same_v<ScaleConfig, ScodesCanonicalTypes::ScaleConfig>,
+                "scodes descriptor types must be invariant across tiles");
 
   int const num_groups = a.num_groups;
-  flashinfer::AlignedAllocator allocator(a.int_buffer, a.int_buffer_bytes);
-  auto problem_sizes = allocator.aligned_alloc<typename ProblemShape::UnderlyingProblemShape>(
-      num_groups * sizeof(typename ProblemShape::UnderlyingProblemShape), 16, "scodes_problem_sizes");
-  auto A_ptr = allocator.aligned_alloc<const typename Gemm::ElementA*>(
-      num_groups * sizeof(const typename Gemm::ElementA*), 16, "scodes_A_ptr");
-  auto B_ptr = allocator.aligned_alloc<const typename Gemm::ElementB*>(
-      num_groups * sizeof(const typename Gemm::ElementB*), 16, "scodes_B_ptr");
-  auto D_ptr = allocator.aligned_alloc<typename Gemm::EpilogueOutputOp::ElementOutput*>(
-      num_groups * sizeof(typename Gemm::EpilogueOutputOp::ElementOutput*), 16, "scodes_D_ptr");
-  auto SFA_ptr = allocator.aligned_alloc<const ElementSFA*>(num_groups * sizeof(const ElementSFA*), 16,
-                                                           "scodes_SFA_ptr");
-  auto SFB_ptr = allocator.aligned_alloc<const ElementSFB*>(num_groups * sizeof(const ElementSFB*), 16,
-                                                           "scodes_SFB_ptr");
-  auto stride_A = allocator.aligned_alloc<StrideA>(num_groups * sizeof(StrideA), 16, "scodes_stride_A");
-  auto stride_B = allocator.aligned_alloc<StrideB>(num_groups * sizeof(StrideB), 16, "scodes_stride_B");
-  auto stride_D = allocator.aligned_alloc<StrideD>(num_groups * sizeof(StrideD), 16, "scodes_stride_D");
-  auto layout_SFA = allocator.aligned_alloc<LayoutSFA>(num_groups * sizeof(LayoutSFA), 16, "scodes_layout_SFA");
-  auto layout_SFB = allocator.aligned_alloc<LayoutSFB>(num_groups * sizeof(LayoutSFB), 16, "scodes_layout_SFB");
+  auto descs = scodes_alloc_descs<ProblemShape, StrideA, StrideB, StrideD, LayoutSFA, LayoutSFB,
+                                  typename Gemm::ElementA, typename Gemm::ElementB, ElementSFA, ElementSFB,
+                                  typename Gemm::EpilogueOutputOp::ElementOutput>(
+      a.int_buffer, a.int_buffer_bytes, num_groups);
 
-  int num_threads = std::min(num_groups, 1024);
-  int num_blocks = (num_groups + num_threads - 1) / num_threads;
-  cudaLaunchConfig_t config;
-  config.gridDim = num_blocks;
-  config.blockDim = num_threads;
-  config.dynamicSmemBytes = 0;
-  config.stream = a.stream;
-  cudaLaunchAttribute attrs[1];
-  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attrs[0].val.programmaticStreamSerializationAllowed = true;
-  config.numAttrs = 1;
-  config.attrs = attrs;
-  auto prepare_args_kernel =
-      scodes_group_gemm_args<ScaleGranularity, ScaleConfig, ElementA, ElementB, ElementSFA, ElementSFB, ElementD,
-                             typename ProblemShape::UnderlyingProblemShape, StrideA, StrideB, StrideD, LayoutSFA,
-                             LayoutSFB>;
-  cudaError_t err = cudaLaunchKernelEx(
-      &config, prepare_args_kernel, static_cast<ElementA*>(a.weight), static_cast<ElementB*>(a.act),
-      static_cast<ElementSFA*>(a.weight_scales), static_cast<ElementSFB*>(a.act_scales),
-      static_cast<ElementD*>(a.out), a.m_indptr, a.n, a.k, num_groups, problem_sizes, A_ptr, B_ptr, SFA_ptr,
-      SFB_ptr, D_ptr, stride_A, stride_B, stride_D, layout_SFA, layout_SFB);
-  if (err != cudaSuccess) {
-    return err;
+  if (!a.skip_args_kernel) {
+    int num_threads = std::min(num_groups, 1024);
+    int num_blocks = (num_groups + num_threads - 1) / num_threads;
+    cudaLaunchConfig_t config;
+    config.gridDim = num_blocks;
+    config.blockDim = num_threads;
+    config.dynamicSmemBytes = 0;
+    config.stream = a.stream;
+    cudaLaunchAttribute attrs[1];
+    attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[0].val.programmaticStreamSerializationAllowed = true;
+    config.numAttrs = 1;
+    config.attrs = attrs;
+    auto prepare_args_kernel =
+        scodes_group_gemm_args<ScaleGranularity, ScaleConfig, ElementA, ElementB, ElementSFA, ElementSFB, ElementD,
+                               typename ProblemShape::UnderlyingProblemShape, StrideA, StrideB, StrideD, LayoutSFA,
+                               LayoutSFB>;
+    cudaError_t err = cudaLaunchKernelEx(
+        &config, prepare_args_kernel, static_cast<ElementA*>(a.weight), static_cast<ElementB*>(a.act),
+        static_cast<ElementSFA*>(a.weight_scales), static_cast<ElementSFB*>(a.act_scales),
+        static_cast<ElementD*>(a.out), a.m_indptr, a.n, a.k, num_groups, descs.problem_sizes, descs.A_ptr,
+        descs.B_ptr, descs.SFA_ptr, descs.SFB_ptr, descs.D_ptr, descs.stride_A, descs.stride_B, descs.stride_D,
+        descs.layout_SFA, descs.layout_SFB);
+    if (err != cudaSuccess) {
+      return err;
+    }
   }
 
   thread_local int last_device_id = -1;
@@ -194,23 +270,23 @@ cudaError_t ScodesGroupGemm(ScodesArgs const& a) {
   hw_info.device_id = a.device_id;
   hw_info.sm_count = sm_count;
   typename Gemm::Arguments arguments{cutlass::gemm::GemmUniversalMode::kGrouped,
-                                     {num_groups, problem_sizes, /*problem_sizes_host=*/nullptr},
+                                     {num_groups, descs.problem_sizes, /*problem_sizes_host=*/nullptr},
                                      {
-                                         A_ptr,
-                                         stride_A,
-                                         B_ptr,
-                                         stride_B,
-                                         SFA_ptr,
-                                         layout_SFA,
-                                         SFB_ptr,
-                                         layout_SFB,
+                                         descs.A_ptr,
+                                         descs.stride_A,
+                                         descs.B_ptr,
+                                         descs.stride_B,
+                                         descs.SFA_ptr,
+                                         descs.layout_SFA,
+                                         descs.SFB_ptr,
+                                         descs.layout_SFB,
                                      },
                                      {
                                          {},
                                          nullptr,
                                          nullptr,
-                                         D_ptr,
-                                         stride_D,
+                                         descs.D_ptr,
+                                         descs.stride_D,
                                      },
                                      hw_info};
   arguments.mainloop.scodes_codes = a.codes;
