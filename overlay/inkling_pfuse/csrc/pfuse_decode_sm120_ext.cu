@@ -897,6 +897,213 @@ torch::Tensor rms_norm_multi3_bf16_cuda(
   return out;
 }
 
+__device__ __forceinline__ void mma_m16n8k16_bf16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+      : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+        "r"(b0), "r"(b1),
+        "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+}
+
+struct ControllerMixParams {
+  const float* partials;       // [NM, 5, T, 64] FP32
+  const __nv_bfloat16* gain;   // [NM, 2304, 64] BF16
+  const __nv_bfloat16* forget; // [NM, 2304, 64] BF16
+  const float* dest;           // [NQS, T, 2304] FP32
+  const float* msg;            // [NM, T, 2304] FP32
+  float* out;                  // [NM, T, 2304] FP32
+  int tokens;
+  int dest_stride;
+};
+
+// SM120 native CUDA _controller_mix for R=64, D=2304, T<=64 (5 split-K groups).
+// Uses exact mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 accumulation order (0 differing bits vs Triton),
+// 100% coalesced 128B/row gain & forget loads, single __syncthreads(), and PDL overlap.
+// Grid = (36, ceil(T/16), NM), Block = 128 (4 warps; each warp owns 16 cols x 16 rows).
+template <bool PDL>
+__global__ void __launch_bounds__(128, 4) k_controller_mix_decode(const ControllerMixParams p) {
+  if constexpr (PDL) {
+    pdl_wait();
+    pdl_launch_dependents();
+  }
+  constexpr int kRank = 64;
+  constexpr int kBM = 16;
+  constexpr int kLd = 72;  // 64 + 8 BF16 padding (16B aligned, 0 SMEM bank conflicts)
+
+  const int ct = blockIdx.x;  // 0..35
+  const int rt = blockIdx.y;  // 0..ceil(T/16)-1
+  const int m = blockIdx.z;   // 0..NM-1
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g_lane = lane >> 2;
+  const int t_lane = lane & 3;
+  const int T = p.tokens;
+  const int row0 = rt * kBM;
+  const int col0 = ct * 64;
+
+  __shared__ __align__(16) __nv_bfloat16 sH[kBM][kLd];
+  __shared__ __align__(16) __nv_bfloat16 sG[64][kLd];
+  __shared__ __align__(16) __nv_bfloat16 sF[64][kLd];
+
+  // 1. Reduce partials[m, 0..4, row0..row0+15, 0..63] -> BF16 sH in exact ascending group order.
+  const float* p_m = p.partials + (size_t)(m * 5) * T * kRank;
+  const size_t p_grp_stride = (size_t)T * kRank;
+  for (int idx = tid; idx < kBM * 32; idx += 128) {
+    const int lr = idx >> 5;
+    const int lc = (idx & 31) * 2;
+    const int gr = row0 + lr;
+    __nv_bfloat162 h2 = __floats2bfloat162_rn(0.f, 0.f);
+    if (gr < T) {
+      const size_t off = (size_t)gr * kRank + lc;
+      float2 acc = __ldg(reinterpret_cast<const float2*>(p_m + off));
+#pragma unroll
+      for (int g = 1; g < 5; ++g) {
+        float2 pg = __ldg(reinterpret_cast<const float2*>(p_m + g * p_grp_stride + off));
+        acc.x = __fadd_rn(acc.x, pg.x);
+        acc.y = __fadd_rn(acc.y, pg.y);
+      }
+      h2 = __floats2bfloat162_rn(acc.x, acc.y);
+    }
+    *reinterpret_cast<__nv_bfloat162*>(&sH[lr][lc]) = h2;
+  }
+
+  // 2. Load gain & forget tiles [64, 64] BF16 (4 x uint4/thread, 100% coalesced 128B/row).
+  const __nv_bfloat16* gain_mc = p.gain + ((size_t)m * kD + col0) * kRank;
+  const __nv_bfloat16* forget_mc = p.forget + ((size_t)m * kD + col0) * kRank;
+  const int ld_r0 = tid >> 3;
+  const int ld_c = (tid & 7) * 8;
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    const int r = s * 16 + ld_r0;
+    *reinterpret_cast<uint4*>(&sG[r][ld_c]) =
+        __ldg(reinterpret_cast<const uint4*>(gain_mc + (size_t)r * kRank + ld_c));
+    *reinterpret_cast<uint4*>(&sF[r][ld_c]) =
+        __ldg(reinterpret_cast<const uint4*>(forget_mc + (size_t)r * kRank + ld_c));
+  }
+  __syncthreads();
+
+  // 3. Exact m16n8k16 MMA across R=64 (4 K-steps), then (1 - tanh(forget))*dest + tanh(gain)*msg.
+  const int w_col_base = warp * 16;
+  float g00 = 0.f, g01 = 0.f, g02 = 0.f, g03 = 0.f;
+  float g10 = 0.f, g11 = 0.f, g12 = 0.f, g13 = 0.f;
+  float f00 = 0.f, f01 = 0.f, f02 = 0.f, f03 = 0.f;
+  float f10 = 0.f, f11 = 0.f, f12 = 0.f, f13 = 0.f;
+#pragma unroll
+  for (int ks = 0; ks < 64; ks += 16) {
+    uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sH[g_lane + 0][ks + t_lane * 2]);
+    uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sH[g_lane + 8][ks + t_lane * 2]);
+    uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sH[g_lane + 0][ks + 8 + t_lane * 2]);
+    uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sH[g_lane + 8][ks + 8 + t_lane * 2]);
+
+    uint32_t bg00 = *reinterpret_cast<const uint32_t*>(&sG[w_col_base + 0 + g_lane][ks + t_lane * 2]);
+    uint32_t bg01 = *reinterpret_cast<const uint32_t*>(&sG[w_col_base + 0 + g_lane][ks + 8 + t_lane * 2]);
+    mma_m16n8k16_bf16(g00, g01, g02, g03, a0, a1, a2, a3, bg00, bg01, g00, g01, g02, g03);
+
+    uint32_t bg10 = *reinterpret_cast<const uint32_t*>(&sG[w_col_base + 8 + g_lane][ks + t_lane * 2]);
+    uint32_t bg11 = *reinterpret_cast<const uint32_t*>(&sG[w_col_base + 8 + g_lane][ks + 8 + t_lane * 2]);
+    mma_m16n8k16_bf16(g10, g11, g12, g13, a0, a1, a2, a3, bg10, bg11, g10, g11, g12, g13);
+
+    uint32_t bf00 = *reinterpret_cast<const uint32_t*>(&sF[w_col_base + 0 + g_lane][ks + t_lane * 2]);
+    uint32_t bf01 = *reinterpret_cast<const uint32_t*>(&sF[w_col_base + 0 + g_lane][ks + 8 + t_lane * 2]);
+    mma_m16n8k16_bf16(f00, f01, f02, f03, a0, a1, a2, a3, bf00, bf01, f00, f01, f02, f03);
+
+    uint32_t bf10 = *reinterpret_cast<const uint32_t*>(&sF[w_col_base + 8 + g_lane][ks + t_lane * 2]);
+    uint32_t bf11 = *reinterpret_cast<const uint32_t*>(&sF[w_col_base + 8 + g_lane][ks + 8 + t_lane * 2]);
+    mma_m16n8k16_bf16(f10, f11, f12, f13, a0, a1, a2, a3, bf10, bf11, f10, f11, f12, f13);
+  }
+
+  const float* dest_m = p.dest + (size_t)m * p.dest_stride;
+  const float* msg_m = p.msg + (size_t)m * T * kD;
+  float* out_m = p.out + (size_t)m * T * kD;
+
+  auto write_pair = [&](int gr, int gc, float gx, float gy, float fx, float fy) {
+    if (gr < T) {
+      const size_t off = (size_t)gr * kD + gc;
+      float2 dv = __ldg(reinterpret_cast<const float2*>(dest_m + off));
+      float2 mv = __ldg(reinterpret_cast<const float2*>(msg_m + off));
+      float2 ov;
+      ov.x = __fadd_rn(__fmul_rn(__fsub_rn(1.0f, tanhf(fx)), dv.x), __fmul_rn(tanhf(gx), mv.x));
+      ov.y = __fadd_rn(__fmul_rn(__fsub_rn(1.0f, tanhf(fy)), dv.y), __fmul_rn(tanhf(gy), mv.y));
+      *reinterpret_cast<float2*>(out_m + off) = ov;
+    }
+  };
+  const int rr0 = row0 + g_lane;
+  const int rr1 = rr0 + 8;
+  const int cc0 = col0 + w_col_base + t_lane * 2;
+  const int cc1 = cc0 + 8;
+  write_pair(rr0, cc0, g00, g01, f00, f01);
+  write_pair(rr1, cc0, g02, g03, f02, f03);
+  write_pair(rr0, cc1, g10, g11, f10, f11);
+  write_pair(rr1, cc1, g12, g13, f12, f13);
+}
+
+torch::Tensor controller_mix_decode_cuda(
+    const torch::Tensor& partials,
+    const torch::Tensor& gain,
+    const torch::Tensor& forget,
+    const torch::Tensor& dest,
+    const torch::Tensor& msg,
+    bool pdl) {
+  c10::cuda::CUDAGuard guard(partials.device());
+  const int nm = static_cast<int>(gain.size(0));
+  const int tokens = static_cast<int>(msg.size(1));
+  TORCH_CHECK(gain.size(1) == kD && gain.size(2) == 64 && partials.size(1) == 5,
+              "controller_mix_decode_cuda: requires D=2304, R=64, groups=5");
+  auto out = torch::empty({nm, tokens, kD}, msg.options());
+  if (tokens == 0) return out;
+
+  ControllerMixParams p{};
+  p.partials = partials.data_ptr<float>();
+  p.gain = reinterpret_cast<const __nv_bfloat16*>(gain.data_ptr());
+  p.forget = reinterpret_cast<const __nv_bfloat16*>(forget.data_ptr());
+  p.dest = dest.data_ptr<float>();
+  p.msg = msg.data_ptr<float>();
+  p.out = out.data_ptr<float>();
+  p.tokens = tokens;
+  p.dest_stride = (dest.size(0) == 1) ? 0 : (tokens * kD);
+
+  dim3 grid(36u, static_cast<unsigned int>((tokens + 15) / 16), static_cast<unsigned int>(nm));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(partials.device().index()).stream();
+  if (pdl) launch_with_pdl(k_controller_mix_decode<true>, p, grid, dim3(128), stream, true);
+  else     launch_with_pdl(k_controller_mix_decode<false>, p, grid, dim3(128), stream, false);
+  return out;
+}
+
+torch::Tensor rms_norm_decode_bf16_cuda(
+    const torch::Tensor& x,
+    const std::vector<torch::Tensor>& norm_weights,
+    double eps,
+    bool pdl) {
+  c10::cuda::CUDAGuard guard(x.device());
+  const int nm = static_cast<int>(x.size(0));
+  const int tokens = static_cast<int>(x.size(1));
+  TORCH_CHECK((nm == 1 || nm == 3) && x.size(2) == kD, "rms_norm_decode_bf16_cuda: expects [1|3, T, 2304]");
+  TORCH_CHECK(static_cast<int>(norm_weights.size()) == nm, "rms_norm_decode_bf16_cuda: norm_weights mismatch");
+  auto out = (nm == 1) ? torch::empty({tokens, kD}, norm_weights[0].options())
+                       : torch::empty({nm, tokens, kD}, norm_weights[0].options());
+  if (tokens == 0) return out;
+  MultiRmsParams p{};
+  p.x = x.data_ptr<float>();
+  p.w0 = reinterpret_cast<const __nv_bfloat16*>(norm_weights[0].data_ptr());
+  p.w1 = (nm > 1) ? reinterpret_cast<const __nv_bfloat16*>(norm_weights[1].data_ptr()) : nullptr;
+  p.w2 = (nm > 2) ? reinterpret_cast<const __nv_bfloat16*>(norm_weights[2].data_ptr()) : nullptr;
+  p.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
+  p.tokens = tokens;
+  p.eps = static_cast<float>(eps);
+  dim3 grid(static_cast<unsigned int>(tokens), static_cast<unsigned int>(nm));
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.device().index()).stream();
+  if (pdl) launch_with_pdl(k_rms_norm_multi3_bf16<true>, p, grid, dim3(32), stream, true);
+  else     launch_with_pdl(k_rms_norm_multi3_bf16<false>, p, grid, dim3(32), stream, false);
+  return out;
+}
+
 }  // namespace pfuse_decode_sm120
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -906,4 +1113,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "SM120 fused attn_res(state) + attn_res(bank) + controller_norm (D=2304)");
   m.def("rms_norm_multi3_bf16_cuda", &pfuse_decode_sm120::rms_norm_multi3_bf16_cuda,
         "SM120 fused 3-weight RMSNorm FP32->BF16 (D=2304)");
+  m.def("rms_norm_decode_bf16_cuda", &pfuse_decode_sm120::rms_norm_decode_bf16_cuda,
+        "SM120 1-warp PDL RMSNorm FP32->BF16 for NM in {1,3} (D=2304)");
+  m.def("controller_mix_decode_cuda", &pfuse_decode_sm120::controller_mix_decode_cuda,
+        "SM120 m16n8k16 PDL _controller_mix for R=64, D=2304, T<=64");
 }
