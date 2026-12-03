@@ -167,7 +167,7 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 | `DROP_DUP_WEIGHTS` | `1` (`mxfp8`) / `0` (`bf16`) | Bit-exact removal of duplicate raw BF16 (`qkvr`/`wo_ud`/`lm_head`) & raw `scodes` scales (**+3.29 GiB** VRAM reclaimed) |
 | `SWA_KV_FP8` | `1` (`mxfp8`) / `0` (`bf16`) | Page-major per-32 UE8M0 MXFP8 target SWA KV (`84,480 B/tok` vs `163,840 B/tok` BF16 = **1.94×** smaller) |
 | `HICACHE_SIZE` | `0` (disabled) | Opt-in pinned Host-DDR5 HiCache size in GB (e.g. `24` adds **+1.10M** global + **+54.9K** SWA tokens over async PCIe DMA on `mxfp8`/`kv8k4v`) |
-| `HOST` / `PORT` | `127.0.0.1` / `30000` | Bind address and port on the host |
+| `HOST` / `PORT` | `127.0.0.1` / `30000` | Bind address(es) and port on the host; `HOST` accepts a comma-separated list of IPs and/or the keywords `localhost`, `tailscale`, `lan` (resolved at launch), e.g. `HOST=tailscale,lan,localhost` |
 | `MODEL_DIR` | `~/models/Inkling-2-Mini` | Target checkpoint path |
 | `DFLASH2_DIR` | `~/models/Inkling-2-Mini-DFlash2` | DFlash2 drafter path |
 | `CACHE_DIR` | `~/.cache/inkling2-mini` | Persistent JIT cache for compiled `sm_120` extensions |

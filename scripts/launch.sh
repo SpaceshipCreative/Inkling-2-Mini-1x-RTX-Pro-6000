@@ -178,13 +178,43 @@ fi
 if [[ "$DOCKER_PRIVILEGED" == "1" ]]; then
   PROF_ARGS+=(--privileged)
 fi
+# HOST is a comma-separated list of bind addresses and/or keywords, resolved on this machine at launch:
+#   localhost -> 127.0.0.1
+#   tailscale -> this node's Tailscale IPv4 (`tailscale ip -4`)
+#   lan       -> IPv4 of the interface carrying the main-table default route
+#   <IP>      -> used as-is
+# e.g. HOST=tailscale,lan,localhost. Each address gets its own -p publish (avoid 0.0.0.0).
+_resolve_bind_host() {
+  local dev
+  case "$1" in
+    localhost|loopback) echo "127.0.0.1" ;;
+    tailscale|ts)
+      command -v tailscale >/dev/null 2>&1 && tailscale ip -4 2>/dev/null | head -n1 ;;
+    lan)
+      dev="$(ip -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')"
+      [[ -n "$dev" ]] && ip -4 -o addr show dev "$dev" scope global 2>/dev/null | awk '{split($4, a, "/"); print a[1]; exit}' ;;
+    *) echo "$1" ;;
+  esac
+}
+PORT_ARGS=()
+BIND_ADDRS=()
+IFS=',' read -r -a _BIND_HOSTS <<< "$HOST"
+for _h in "${_BIND_HOSTS[@]}"; do
+  _h="${_h//[[:space:]]/}"
+  [[ -n "$_h" ]] || continue
+  _addr="$(_resolve_bind_host "$_h")"
+  [[ -n "$_addr" ]] || { echo "Could not resolve HOST entry '$_h' to an IPv4 address" >&2; exit 1; }
+  BIND_ADDRS+=("$_addr")
+  PORT_ARGS+=(-p "${_addr}:${PORT}:30000")
+done
+[[ ${#PORT_ARGS[@]} -gt 0 ]] || { echo "HOST must contain at least one bind address" >&2; exit 1; }
 
 docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   --gpus "$GPU_DEVICE" \
   --ipc=host \
   --shm-size 32g \
   "${HICACHE_ARGS[@]}" \
-  -p "${HOST}:${PORT}:30000" \
+  "${PORT_ARGS[@]}" \
   -v "${MODEL_DIR}:/model:ro" \
   -v "${DFLASH2_DIR}:/draft:ro" \
   -v "${OVERLAY_DIR}:/opt/inkling-overlay:ro" \
@@ -297,4 +327,4 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
     --port 30000 \
     "$@"
 
-echo "Started $NAME on http://${HOST}:${PORT} (first boot builds SM 120 CUDA extensions into ${CACHE_DIR}; subsequent boots reuse cache)."
+echo "Started $NAME on port ${PORT} bound to: ${BIND_ADDRS[*]} (first boot builds SM 120 CUDA extensions into ${CACHE_DIR}; subsequent boots reuse cache)."
