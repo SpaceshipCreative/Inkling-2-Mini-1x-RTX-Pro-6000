@@ -150,11 +150,14 @@ def build(weight, old=None):
     """Quantize weight [N, K] BF16 to MXFP8 (inkling_draftbytes.quant "mx") and swizzle its scales. With ``old`` the
     existing tensors are refilled in place (their addresses stay valid for anything captured)."""
     from flashinfer import block_scale_interleave
+    from inkling_draftbytes import w8gemv
     from inkling_draftbytes.quant import quantize
 
     with torch.no_grad():
         pack = quantize(weight.detach(), "mx", out=None if old is None else old.pack)
         sf = block_scale_interleave(pack.scale.contiguous())
+        if weight.is_cuda:
+            w8gemv.prepare_sm120(weight.device)
         if old is not None and old.sf.shape == sf.shape and old.sf.dtype == sf.dtype and old.sf.device == sf.device:
             old.sf.copy_(sf)
             return old
@@ -175,6 +178,10 @@ def why_not(x, w):
     if not x.is_contiguous() or x.data_ptr() % 16:
         return "not contiguous / 16-byte aligned"
     if not 0 < x.shape[0] <= STATE["ctx8_max_m"]:
+        return "rows"
+    from inkling_draftbytes import w8gemv
+
+    if x.shape[0] <= 64 and w8gemv.sm120_supported(x.device) and not w8gemv.sm120_eligible(w.pack, int(x.shape[0]), x.device):
         return "rows"
     return None
 
@@ -282,8 +289,15 @@ def _declare_derived(module):
 
 
 def gemm(x2, w, out=None):
-    """[M, K] BF16 -> [M, N] BF16: flashinfer.mxfp8_quantize + mm_mxfp8(backend="b12x"), default tile plan (no
-    autotuning, no tuned-tactic lookup: the default plan per shape)."""
+    """[M, K] BF16 -> [M, N] BF16: SM120 zero-shuffle w8gemv for decode-sized M (1.5-1.7x faster than BF16 cuBLAS
+    and ~2.5-3.5x faster than b12x), falling back to FlashInfer b12x mm_mxfp8 for larger M."""
+    from inkling_draftbytes import w8gemv
+
+    if w8gemv.sm120_eligible(w.pack, int(x2.shape[0]), x2.device):
+        y = w8gemv.linear_sm120(x2, w.pack, None, out=out)
+        if y is not None:
+            return y
+
     from flashinfer import mm_mxfp8, mxfp8_quantize
     from flashinfer.autotuner import autotune
 
