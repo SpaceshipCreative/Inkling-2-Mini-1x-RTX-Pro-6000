@@ -22,6 +22,7 @@ LOG = logging.getLogger("inkling_kv12s")
 
 SWA_KV_FP8 = os.environ.get("INKLING_SWA_KV_FP8", "").strip().lower() in ("1", "on", "true", "yes")
 _CUDA_EXT = []
+_SM_COUNTS: dict[int, int] = {}
 
 
 def _ext():
@@ -95,7 +96,11 @@ def _choose_swa_splits(batch, heads_k, window_left, device):
     """Choose split count for SWA decode/verify (<= 16 so combine_gate_sink uses unrolled fast path)."""
     max_keys = max(128, int(window_left) + 64)
     tiles = (max_keys + 31) // 32
-    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    idx = device.index if getattr(device, "index", None) is not None else torch.cuda.current_device()
+    sms = _SM_COUNTS.get(idx)
+    if sms is None:
+        sms = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _SM_COUNTS[idx] = sms
     work = max(1, batch * heads_k)
     want = max(1, min(16, (sms * 2 + work - 1) // work, tiles))
     return want
