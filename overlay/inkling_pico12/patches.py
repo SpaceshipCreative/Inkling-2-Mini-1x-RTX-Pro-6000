@@ -496,6 +496,16 @@ def drop_duplicate_raw_weights(model):
                 if w_entry is not None and wo is not None and w_entry.fmt != wo.BF16X:
                     continue
                 freed += ops.drop_raw_weight(sub.weight, pack, wide_entry=w_entry)
+                if sub is mod.qkvr:
+                    mxp = mod.__dict__.get("_inkling_mx8_qkvr")
+                    if mxp is not None:
+                        mxp["ptr"] = sub.weight.data_ptr()
+                        mxp["ver"] = sub.weight._version
+                elif sub is mod.wo_ud:
+                    mxp = sub.__dict__.get("_inkling_mx8_oproj")
+                    if mxp is not None:
+                        mxp["ptr"] = sub.weight.data_ptr()
+                        mxp["ver"] = sub.weight._version
                 n_dense += 1
 
     llm = getattr(model, "llm", None)

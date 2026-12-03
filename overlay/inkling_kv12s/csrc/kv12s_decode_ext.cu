@@ -25,6 +25,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -141,9 +142,10 @@ __device__ __forceinline__ uint32_t ldg8_u32(const uint8_t* p) {
 }
 
 __device__ __forceinline__ uint32_t decode2_e4m3_ue8m0(uint16_t fp8x2, float scale) {
-  __nv_fp8x2_e4m3 v;
-  v.__x = fp8x2;
-  const float2 f = static_cast<float2>(v);
+  uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(fp8x2));
+  const __half2 hh = *reinterpret_cast<const __half2*>(&h2);
+  const float2 f = __half22float2(hh);
   const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * scale, f.y * scale);
   return *reinterpret_cast<const uint32_t*>(&b);
 }
@@ -472,7 +474,7 @@ __global__ void __launch_bounds__((QRows <= 16) ? 64 : 128, (QRows <= 16) ? 4 : 
       const uint8_t* ex_b = (KV_MODE == 0)
                                 ? (p.ex + cur_st + ((size_t)hk * kDim + doff) / 2)
                                 : (p.ex + cur_st + (size_t)hk * 4 + g32);
-      if ((c + 1) * kPage <= seqlen) {
+      if (KV_MODE == 3 || (c + 1) * kPage <= seqlen) {
 #pragma unroll
         for (int u = 0; u < kVecs; ++u) {
           const int r = first_ti * kBN + rg + u * kRowStride;
@@ -528,7 +530,7 @@ __global__ void __launch_bounds__((QRows <= 16) ? 64 : 128, (QRows <= 16) ? 4 : 
 
     const bool is_packed_k = page_ok && (flg == 1) && (KV_MODE != 0 || ref_k == 0);
     const bool is_packed_v = page_ok && (flg == 1) && (KV_MODE != 0 || ref_v == 0);
-    const bool is_packed_full = is_packed_k && is_packed_v && (page_end_pos <= seqlen);
+    const bool is_packed_full = is_packed_k && is_packed_v && (KV_MODE == 3 || page_end_pos <= seqlen);
     const bool no_bias = (p.window_left < 0) && (page_end_pos - 1 <= bias_cutoff) && (page_end_pos <= seqlen - length);
 
     if (__builtin_expect(is_packed_full, 1)) {

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cstdint>
 
@@ -29,9 +30,10 @@ struct PackedKVView {
 };
 
 __device__ __forceinline__ uint32_t decode2_e4m3_ue8m0(uint16_t fp8x2, float scale) {
-  __nv_fp8x2_e4m3 v;
-  v.__x = fp8x2;
-  const float2 f = static_cast<float2>(v);
+  uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(fp8x2));
+  const __half2 hh = *reinterpret_cast<const __half2*>(&h2);
+  const float2 f = __half22float2(hh);
   const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * scale, f.y * scale);
   return *reinterpret_cast<const uint32_t*>(&b);
 }
@@ -79,9 +81,9 @@ __device__ __forceinline__ uint4 unpack_kv12s_vec8_hoisted(const PackedKVView& p
     return *reinterpret_cast<const uint4*>(src + element);
   }
   if (p.kv_mode == 1) {
-    const uint2 fp8_8 = *reinterpret_cast<const uint2*>(p.sm + start + element);
+    const uint2 fp8_8 = __ldg(reinterpret_cast<const uint2*>(p.sm + start + element));
     const int sf_off = ((kind * 128 + row) * p.kv_heads + head) * 4 + (dim >> 5);
-    const uint8_t sf = p.ex[start + sf_off];
+    const uint8_t sf = __ldg(p.ex + start + sf_off);
     return decode8_mxfp8(fp8_8, sf);
   }
   if (p.kv_mode == 2) {
@@ -142,9 +144,9 @@ __device__ __forceinline__ uint4 unpack_kv12s_vec8(const PackedKVView& p, int pa
   const long long start = static_cast<long long>(page) * p.packed_stride;
   if (p.kv_mode == 3) {
     const int element = ((kind * 128 + row) * p.kv_heads + head) * 128 + dim;
-    const uint2 fp8_8 = *reinterpret_cast<const uint2*>(p.sm + start + element);
+    const uint2 fp8_8 = __ldg(reinterpret_cast<const uint2*>(p.sm + start + element));
     const int sf_off = ((kind * 128 + row) * p.kv_heads + head) * 4 + (dim >> 5);
-    const uint8_t sf = p.ex[start + sf_off];
+    const uint8_t sf = __ldg(p.ex + start + sf_off);
     return decode8_mxfp8(fp8_8, sf);
   }
   const int flag = p.flags[start / sizeof(int)];

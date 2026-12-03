@@ -175,7 +175,7 @@ template <bool kLocal, bool kPacked, int kW, bool kPackedKV = false, bool kGate 
 __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
   constexpr int kThr = kW * 32;
   constexpr int kBMw = 16 * kW;
-  constexpr bool kDblBuf = (kW == 8 && !kPackedKV);
+  constexpr bool kDblBuf = (kW == 8);
   constexpr bool kZeroSmemBias = (kW == 8);
   constexpr int kBufs = kDblBuf ? 2 : 1;
   using namespace dev;
