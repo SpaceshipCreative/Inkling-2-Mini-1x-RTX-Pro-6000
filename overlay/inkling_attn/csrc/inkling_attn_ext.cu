@@ -371,17 +371,10 @@ void fwd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
 }
 
 template <bool kMXQK, bool kGate>
-void launch_mx(const inkling_attn_mx::MxParams& p, dim3 blocks, cudaStream_t stream) {
-  constexpr int smem = inkling_attn_mx::tstage_bytes();
-  static bool configured[256] = {};
-  int dev = 0;
-  C10_CUDA_CHECK(cudaGetDevice(&dev));
-  if (!configured[dev]) {
-    C10_CUDA_CHECK(cudaFuncSetAttribute(inkling_attn_mx::prefill_fwd_mx<kMXQK, kGate>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    configured[dev] = true;
-  }
-  inkling_attn_mx::prefill_fwd_mx<kMXQK, kGate><<<blocks, 256, smem, stream>>>(p);
+void launch_mx(const inkling_attn_mx::MxParams& p, int64_t T, int64_t n_req, int64_t H, cudaStream_t stream) {
+  const int64_t extra = n_req > 0 ? n_req - 1 : 0;
+  const dim3 blocks(static_cast<unsigned>(((T + 63) / 64 + extra) * H));
+  inkling_attn_mx::prefill_fwd_mx<kMXQK, kGate, 4, 3, true><<<blocks, 128, 0, stream>>>(p);
 }
 
 void fwd_mx(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v, const torch::Tensor& page_table,
@@ -391,7 +384,8 @@ void fwd_mx(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor&
             const c10::optional<torch::Tensor>& k_fp8, const c10::optional<torch::Tensor>& k_sf,
             const c10::optional<torch::Tensor>& k_mean,
             const c10::optional<torch::Tensor>& gate, const c10::optional<torch::Tensor>& sinks,
-            const c10::optional<torch::Tensor>& y, bool zero_tail, bool projp_ready) {
+            const c10::optional<torch::Tensor>& y, bool zero_tail, bool projp_ready,
+            const c10::optional<torch::Tensor>& k_mean_ws) {
   const int64_t T = q.size(0), H = q.size(1);
   const int64_t num_pages = k.size(0), page_size = k.size(1), hkv = k.size(2);
   const int64_t n_req = cu_q.numel() - 1;
@@ -432,11 +426,25 @@ void fwd_mx(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor&
                       aligned(k_mean->data_ptr(), 16),
                   "inkling_attn: k_mean must be a 16-byte aligned CUDA fp32 [hkv, 128] buffer");
       k_mean_ptr = k_mean->data_ptr<float>();
-      inkling_attn_mx::compute_k_mean_bf16<<<static_cast<unsigned>(hkv), dim3(128, 4), 0, stream>>>(
-          reinterpret_cast<const __nv_bfloat16*>(k.data_ptr()), k.stride(0), k.stride(1), k.stride(2),
-          page_table.data_ptr<int>(), page_table.stride(0), cu_q.data_ptr<int>(), seq_k.data_ptr<int>(),
-          static_cast<int>(n_req), static_cast<int>(page_table.size(1)), static_cast<int>(num_pages),
-          static_cast<int>(page_size), static_cast<int>(hkv), k_mean_ptr);
+      if (k_mean_ws.has_value() && k_mean_ws->is_cuda() && k_mean_ws->scalar_type() == at::kFloat &&
+          k_mean_ws->is_contiguous() &&
+          k_mean_ws->numel() >= inkling_attn_mx::kKMeanSplit * hkv * (inkling_attn::kD + 1)) {
+        float* ws_ptr = k_mean_ws->data_ptr<float>();
+        inkling_attn_mx::compute_k_mean_bf16_split<<<dim3(static_cast<unsigned>(hkv), inkling_attn_mx::kKMeanSplit),
+                                                     128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(k.data_ptr()), k.stride(0), k.stride(1), k.stride(2),
+            page_table.data_ptr<int>(), page_table.stride(0), cu_q.data_ptr<int>(), seq_k.data_ptr<int>(),
+            static_cast<int>(n_req), static_cast<int>(page_table.size(1)), static_cast<int>(num_pages),
+            static_cast<int>(page_size), static_cast<int>(hkv), ws_ptr);
+        inkling_attn_mx::reduce_k_mean_split<<<static_cast<unsigned>(hkv), 128, 0, stream>>>(
+            ws_ptr, static_cast<int>(hkv), k_mean_ptr);
+      } else {
+        inkling_attn_mx::compute_k_mean_bf16<<<static_cast<unsigned>(hkv), dim3(128, 4), 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(k.data_ptr()), k.stride(0), k.stride(1), k.stride(2),
+            page_table.data_ptr<int>(), page_table.stride(0), cu_q.data_ptr<int>(), seq_k.data_ptr<int>(),
+            static_cast<int>(n_req), static_cast<int>(page_table.size(1)), static_cast<int>(num_pages),
+            static_cast<int>(page_size), static_cast<int>(hkv), k_mean_ptr);
+      }
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     const int max_k_blocks = static_cast<int>(std::min<int64_t>(num_pages * page_size * hkv, 3008));
@@ -485,13 +493,12 @@ void fwd_mx(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor&
     }
   }
 
-  const dim3 blocks(static_cast<unsigned>(((T + 127) / 128 + (n_req > 0 ? n_req - 1 : 0)) * H));
   if (mx_qk) {
-    if (gated) launch_mx<true, true>(p, blocks, stream);
-    else launch_mx<true, false>(p, blocks, stream);
+    if (gated) launch_mx<true, true>(p, T, n_req, H, stream);
+    else launch_mx<true, false>(p, T, n_req, H, stream);
   } else {
-    if (gated) launch_mx<false, true>(p, blocks, stream);
-    else launch_mx<false, false>(p, blocks, stream);
+    if (gated) launch_mx<false, true>(p, T, n_req, H, stream);
+    else launch_mx<false, false>(p, T, n_req, H, stream);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -507,7 +514,8 @@ void fwd_mx_packed(const torch::Tensor& q, const std::vector<torch::Tensor>& pac
                    const c10::optional<torch::Tensor>& k_fp8, const c10::optional<torch::Tensor>& k_sf,
                    const c10::optional<torch::Tensor>& k_mean,
                    const c10::optional<torch::Tensor>& gate, const c10::optional<torch::Tensor>& sinks,
-                   const c10::optional<torch::Tensor>& y, bool zero_tail, bool projp_ready) {
+                   const c10::optional<torch::Tensor>& y, bool zero_tail, bool projp_ready,
+                   const c10::optional<torch::Tensor>& k_mean_ws) {
   const int64_t T = q.size(0), H = q.size(1);
   const int64_t n_req = cu_q.numel() - 1;
   const bool gated = gate.has_value();
@@ -572,8 +580,19 @@ void fwd_mx_packed(const torch::Tensor& q, const std::vector<torch::Tensor>& pac
                         aligned(k_mean->data_ptr(), 16),
                     "inkling_attn: k_mean must be a 16-byte aligned CUDA fp32 [hkv, 128] buffer");
         k_mean_ptr = k_mean->data_ptr<float>();
-        inkling_attn_mx::compute_k_mean_kv12s<<<static_cast<unsigned>(hkv), 128, 0, stream>>>(
-            pv, ids.data_ptr<int>(), ends.data_ptr<int>(), static_cast<int>(num_dst), k_mean_ptr);
+        if (k_mean_ws.has_value() && k_mean_ws->is_cuda() && k_mean_ws->scalar_type() == at::kFloat &&
+            k_mean_ws->is_contiguous() &&
+            k_mean_ws->numel() >= inkling_attn_mx::kKMeanSplit * hkv * (inkling_attn::kD + 1)) {
+          float* ws_ptr = k_mean_ws->data_ptr<float>();
+          inkling_attn_mx::compute_k_mean_kv12s_split<<<dim3(static_cast<unsigned>(hkv), inkling_attn_mx::kKMeanSplit),
+                                                        128, 0, stream>>>(
+              pv, ids.data_ptr<int>(), ends.data_ptr<int>(), static_cast<int>(num_dst), ws_ptr);
+          inkling_attn_mx::reduce_k_mean_split<<<static_cast<unsigned>(hkv), 128, 0, stream>>>(
+              ws_ptr, static_cast<int>(hkv), k_mean_ptr);
+        } else {
+          inkling_attn_mx::compute_k_mean_kv12s<<<static_cast<unsigned>(hkv), 128, 0, stream>>>(
+              pv, ids.data_ptr<int>(), ends.data_ptr<int>(), static_cast<int>(num_dst), k_mean_ptr);
+        }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
       }
       inkling_attn_mx::unpack_kv12s_kv_mxk_mxv<<<g_unpack, 128, 0, stream>>>(
@@ -622,13 +641,12 @@ void fwd_mx_packed(const torch::Tensor& q, const std::vector<torch::Tensor>& pac
     }
   }
 
-  const dim3 blocks(static_cast<unsigned>(((T + 127) / 128 + (n_req > 0 ? n_req - 1 : 0)) * H));
   if (mx_qk) {
-    if (gated) launch_mx<true, true>(p, blocks, stream);
-    else launch_mx<true, false>(p, blocks, stream);
+    if (gated) launch_mx<true, true>(p, T, n_req, H, stream);
+    else launch_mx<true, false>(p, T, n_req, H, stream);
   } else {
-    if (gated) launch_mx<false, true>(p, blocks, stream);
-    else launch_mx<false, false>(p, blocks, stream);
+    if (gated) launch_mx<false, true>(p, T, n_req, H, stream);
+    else launch_mx<false, false>(p, T, n_req, H, stream);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -651,7 +669,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("v_fp8"), py::arg("v_sf"), py::arg("k_fp8") = py::none(), py::arg("k_sf") = py::none(),
         py::arg("k_mean") = py::none(),
         py::arg("gate") = py::none(), py::arg("sinks") = py::none(), py::arg("y") = py::none(),
-        py::arg("zero_tail") = true, py::arg("projp_ready") = false);
+        py::arg("zero_tail") = true, py::arg("projp_ready") = false, py::arg("k_mean_ws") = py::none());
   m.def("fwd_mx_packed", &fwd_mx_packed,
         "SM120 direct kv12s -> MXFP8 global prefill attention (zero BF16 V round-trip)",
         py::arg("q"), py::arg("packed_kv"), py::arg("ids"), py::arg("ends"), py::arg("num_dst"),
@@ -660,5 +678,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("v_fp8"), py::arg("v_sf"), py::arg("k_fp8") = py::none(), py::arg("k_sf") = py::none(),
         py::arg("k_mean") = py::none(),
         py::arg("gate") = py::none(), py::arg("sinks") = py::none(), py::arg("y") = py::none(),
-        py::arg("zero_tail") = true, py::arg("projp_ready") = false);
+        py::arg("zero_tail") = true, py::arg("projp_ready") = false, py::arg("k_mean_ws") = py::none());
 }
