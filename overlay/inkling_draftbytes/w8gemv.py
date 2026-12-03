@@ -25,11 +25,132 @@ VARIANTS = (1142, 1144, 1182, 1184, 1242, 1244, 1282, 1284, 1442, 1444, 1482, 14
 MAX_ROWS = 16
 
 _EXT = None
+_SM120_WS: dict[int, object] = {}
+_SM120_OK: dict[int, bool] = {}
 INFO: dict = {}
 
 # (N, K) -> cfg, from the GB10 microbenchmark (2026-11-22); other shapes: DEFAULT_CFG
 TABLE: dict = {}
 DEFAULT_CFG = 1242  # best or within 3 % of best on every draft shape at 1-16 rows (GB10, 2026-11-22)
+
+# Pre-allocated L2 split-K FP32 workspace capacity (elements): covers hot8 (sk=2, M=64, N=16384) and o_proj/down (sk=5, M=32, N=2304).
+SM120_WS_ELEMS = 2 * 64 * 16384
+
+
+def sm120_enabled() -> bool:
+    return os.environ.get("INKLING_DRAFT_W8GEMV_SM120", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
+def sm120_supported(device) -> bool:
+    if not sm120_enabled():
+        return False
+    import torch
+
+    if not torch.cuda.is_available():
+        return False
+    idx = device.index if getattr(device, "index", None) is not None else torch.cuda.current_device()
+    ok = _SM120_OK.get(idx)
+    if ok is None:
+        major, _ = torch.cuda.get_device_capability(idx)
+        ok = (major == 12)
+        _SM120_OK[idx] = ok
+    return ok
+
+
+def prepare_sm120(device, cache_dir: str | None = None):
+    """Eagerly load the SM120 CUDA extension and allocate the split-K workspace before CUDA graph capture."""
+    if not sm120_supported(device):
+        return None
+    import torch
+
+    ext = load(cache_dir=cache_dir)
+    idx = device.index if getattr(device, "index", None) is not None else torch.cuda.current_device()
+    if idx not in _SM120_WS:
+        _SM120_WS[idx] = torch.empty(SM120_WS_ELEMS, dtype=torch.float32, device=device)
+    return ext
+
+
+def _sm120_plan(pack, rows: int):
+    """Return (kind, args) for SM120 fast path where it beats b12x / Triton, else None.
+
+    Verified cold-L2 SM120 winners on RTX PRO 6000 (0.000000 cosine error vs FP32 dequant ref):
+      - o_proj (2304x4096) & down (2304x6912): 1.38x-1.72x vs b12x across M=1..32
+      - qkv (6144x2304) & gate_up (13824x2304): 1.05x-1.25x vs b12x across M=1..16
+      - hot8 (16384x2304 FP8 row-scaled): 1.01x-1.24x vs Triton across M=1..64
+    """
+    from .quant import SCALE_E8M0, SCALE_FP32
+
+    if rows <= 0 or pack.k % 128 != 0 or pack.n % 16 != 0:
+        return None
+    if pack.q.element_size() != 1 or not pack.q.is_contiguous() or pack.q.data_ptr() % 16 != 0:
+        return None
+    if pack.scale is None or not pack.scale.is_contiguous():
+        return None
+
+    n, k = pack.n, pack.k
+    if pack.scale_kind == SCALE_E8M0 and pack.group == 32:
+        if pack.scale.data_ptr() % 4 != 0:
+            return None
+        if n <= 2304 and k >= 4096:
+            if rows <= 8:
+                return ("narrow", (1, 8)) if k <= 4096 else ("smem", (5, 8, 1))
+            if rows <= 16:
+                return ("smem", (4 if k <= 4096 else 5, 8, 1))
+            if rows <= 32:
+                return ("smem", (5, 4, 2))
+            return None
+        if rows <= 16:
+            if n <= 8192:
+                return ("narrow", (1, 4 if rows <= 8 else 2))
+            return ("narrow", (1, 8)) if rows <= 8 else ("narrow", (2, 2))
+        return None
+
+    if pack.scale_kind == SCALE_FP32 and pack.group == k and pack.scale.numel() == n:
+        if pack.scale.data_ptr() % 16 != 0:
+            return None
+        if rows <= 8:
+            return ("smem", (1, 8, 1))
+        if rows <= 16:
+            return ("narrow", (1, 2))
+        if rows <= 32:
+            return ("narrow", (2, 1))
+        if rows <= 64 and 2 * rows * n <= SM120_WS_ELEMS:
+            return ("smem", (2, 8, 1))
+    return None
+
+
+def sm120_eligible(pack, rows: int, device) -> bool:
+    return _EXT is not None and sm120_supported(device) and _sm120_plan(pack, rows) is not None
+
+
+def linear_sm120(x, pack, bias=None, *, pdl: bool = True):
+    """x[..., K] (BF16) @ dequant(pack)^T (+ bias) -> BF16 [..., N] via SM120 zero-shuffle split-K kernels."""
+    import torch
+
+    lead = x.shape[:-1]
+    x2 = x.reshape(-1, x.shape[-1])
+    rows = int(x2.shape[0])
+    plan = _sm120_plan(pack, rows)
+    if plan is None:
+        return None
+    if x2.stride(-1) != 1 or (rows > 1 and (x2.stride(0) % 8 != 0 or x2.stride(0) < x2.shape[1])):
+        x2 = x2.contiguous()
+    if x2.data_ptr() % 16 != 0:
+        x2 = x2.clone()
+    out = torch.empty((rows, pack.n), dtype=torch.bfloat16, device=x2.device)
+    kind, params = plan
+    if kind == "narrow":
+        mt, wk = params
+        _EXT.w8gemv_narrow_sm120(x2, pack.q, pack.scale, bias, out, pack.scale_kind, mt, wk, pdl)
+    else:
+        sk, wpc, mt = params
+        idx = x2.device.index if x2.device.index is not None else torch.cuda.current_device()
+        ws = _SM120_WS.get(idx) if sk > 1 else None
+        if sk > 1 and (ws is None or ws.numel() < sk * rows * pack.n):
+            ws = torch.empty(max(SM120_WS_ELEMS, sk * rows * pack.n), dtype=torch.float32, device=x2.device)
+            _SM120_WS[idx] = ws
+        _EXT.w8gemv_smem_sm120(x2, pack.q, pack.scale, bias, out, ws, pack.scale_kind, sk, wpc, mt, pdl)
+    return out.view(*lead, pack.n)
 
 
 def cuda_flags(arch: str = "120a"):
