@@ -24,22 +24,15 @@ import torch
 TARGET_MODULE = "sglang.srt.models.inkling2"
 MARK = "_inkling_pfuse_forward"
 
-CFG = {"levers": (), "min_rows": 512, "loop_norm": "fused"}
-STATS = {"fused_calls": 0, "stock_calls": 0}
+CFG = {"levers": (), "min_rows": 512, "loop_norm": "fused", "decode": True}
+STATS = {"fused_calls": 0, "decode_fused_calls": 0, "stock_calls": 0}
 
 
 _MODES = ()
+_DECODE_MODES = ()
 
 
-def _eligible(layer, state, forward_batch):
-    mode = forward_batch.forward_mode
-    if mode not in _MODES:
-        return False
-    partial = state.partial
-    if partial.dim() != 2 or partial.shape[0] < CFG["min_rows"] or partial.dtype != torch.bfloat16:
-        return False
-    if partial.shape[1] != 2304 or not state.blocks:
-        return False
+def _norms_ok(layer, partial):
     norms = [layer.mlp_norm] + (
         [layer.attn_norm] if layer.is_local else [layer.q_input_norm, layer.k_input_norm, layer.v_input_norm]
     )
@@ -53,6 +46,41 @@ def _eligible(layer, state, forward_batch):
         and n.eps == norms[0].eps
         for n in norms
     )
+
+
+def _eligible(layer, state, forward_batch):
+    mode = forward_batch.forward_mode
+    if mode not in _MODES:
+        return False
+    partial = state.partial
+    if partial.dim() != 2 or partial.shape[0] < CFG["min_rows"] or partial.dtype != torch.bfloat16:
+        return False
+    if partial.shape[1] != 2304 or not state.blocks:
+        return False
+    return _norms_ok(layer, partial)
+
+
+def _decode_eligible(layer, state, forward_batch, decode_ops):
+    if not CFG["decode"]:
+        return False
+    if "resnorm" not in CFG["levers"] and "loopmix" not in CFG["levers"]:
+        return False
+    mode = forward_batch.forward_mode
+    if mode not in _DECODE_MODES:
+        return False
+    partial = state.partial
+    if (
+        partial.dim() != 2
+        or not (1 <= partial.shape[0] <= decode_ops.MAX_TOKENS)
+        or partial.shape[1] != decode_ops.D
+        or partial.dtype != torch.bfloat16
+        or not partial.is_cuda
+        or not state.blocks
+    ):
+        return False
+    if not decode_ops.is_sm12x(partial.device):
+        return False
+    return _norms_ok(layer, partial)
 
 
 def _state_query(attn_res, kind, layer_idx):
@@ -159,24 +187,116 @@ def _sconv_residual(self, state, attention, mlp, forward_batch, mix, update_scon
     state.partial = new
 
 
+def _fused_decode_attention_input(self, state, messages, decode_ops):
+    """Bit-exact SM120 CUDA decode equivalent of state.attention_input + _attention_input."""
+    attn_res = state.attn_res
+    sources = [*state.blocks, state.partial]
+    if not decode_ops.check_sources(sources):
+        return None
+    queries = _state_query(attn_res, "attn", self.layer_id)
+    if messages is None:
+        if "resnorm" not in CFG["levers"]:
+            return None
+        norms = (self.attn_norm,) if self.is_local else (self.q_input_norm, self.k_input_norm, self.v_input_norm)
+        out = decode_ops.resnorm_decode(
+            sources, None, queries, [n.weight for n in norms], norms[0].eps, attn_res.normalize_values
+        )
+        return out[0] if self.is_local else out
+    if "loopmix" not in CFG["levers"]:
+        return None
+    layer = self.layer_id - self.config.loop_core_layers.start
+    down, gain, forget = (w[0:3] for w in self.controller_weights)
+    bank = messages.blocks
+    if len(bank) != decode_ops.NBP or not decode_ops.check_sources(bank) or bank[0].shape != state.partial.shape:
+        return None
+    norms = (self.attn_norm,) * 3 if self.is_local else (self.q_input_norm, self.k_input_norm, self.v_input_norm)
+    return decode_ops.loop_mix_decode(
+        sources,
+        None,
+        queries,
+        attn_res.normalize_values,
+        bank,
+        messages.scaled_queries[layer, 0:3],
+        down,
+        gain,
+        forget,
+        [n.weight for n in norms],
+        norms[0].eps,
+    )
+
+
+def _fused_decode_mlp_input(self, state, attention, messages, decode_ops):
+    """Bit-exact SM120 CUDA decode equivalent of state.mlp_input (+ messages.mix) + mlp_norm."""
+    attn_res = state.attn_res
+    if attn_res.is_block_boundary(self.layer_id):
+        sources, addend = [*state.blocks, state.partial, attention], None
+    else:
+        sources, addend = [*state.blocks, state.partial], attention
+    if not decode_ops.check_sources(sources, (addend,)):
+        return None
+    queries = _state_query(attn_res, "mlp", self.layer_id)
+    if messages is None:
+        if "resnorm" not in CFG["levers"]:
+            return None
+        return decode_ops.resnorm_decode(
+            sources, addend, queries, [self.mlp_norm.weight], self.mlp_norm.eps, attn_res.normalize_values
+        )[0]
+    if "loopmix" not in CFG["levers"]:
+        return None
+    layer = self.layer_id - self.config.loop_core_layers.start
+    down, gain, forget = (w[3:4] for w in self.controller_weights)
+    bank = messages.blocks
+    if len(bank) != decode_ops.NBP or not decode_ops.check_sources(bank) or bank[0].shape != state.partial.shape:
+        return None
+    return decode_ops.loop_mix_decode(
+        sources,
+        addend,
+        queries,
+        attn_res.normalize_values,
+        bank,
+        messages.scaled_queries[layer, 3:4],
+        down,
+        gain,
+        forget,
+        [self.mlp_norm.weight],
+        self.mlp_norm.eps,
+    )
+
+
 def make_forward(module, stock_forward):
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
-    from . import mix
+    from . import decode_ops, mix
 
-    global _MODES
+    global _MODES, _DECODE_MODES
     _MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
+    _DECODE_MODES = (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY)
+
+    # Pre-compile / load SM120 decode extension outside CUDA graph capture.
+    if (
+        CFG["decode"]
+        and ("resnorm" in CFG["levers"] or "loopmix" in CFG["levers"])
+        and torch.cuda.is_available()
+        and decode_ops.is_sm12x(torch.cuda.current_device())
+    ):
+        decode_ops.ensure_loaded()
 
     routed_output = module.RoutedOutput
     verify_max = module.VERIFY_ROUTED_EPILOGUE_MAX_TOKENS
 
     def _forward(self, state, positions, forward_batch, pass_idx, messages):
-        if not _eligible(self, state, forward_batch):
+        is_prefill = _eligible(self, state, forward_batch)
+        is_decode = (not is_prefill) and _decode_eligible(self, state, forward_batch, decode_ops)
+        if not is_prefill and not is_decode:
             STATS["stock_calls"] += 1
             return stock_forward(self, state, positions, forward_batch, pass_idx, messages)
-        STATS["fused_calls"] += 1
+        if is_decode:
+            STATS["decode_fused_calls"] += 1
+            attn_input = _fused_decode_attention_input(self, state, messages, decode_ops)
+        else:
+            STATS["fused_calls"] += 1
+            attn_input = _fused_attention_input(self, state, messages, mix)
         # ---- stock: attn_input = self._attention_input(state.attention_input(self.layer_id), messages)
-        attn_input = _fused_attention_input(self, state, messages, mix)
         if attn_input is None:
             attn_input = self._attention_input(state.attention_input(self.layer_id), messages)
         elif not isinstance(attn_input, torch.Tensor) or attn_input.dim() == 3:
@@ -184,7 +304,10 @@ def make_forward(module, stock_forward):
         attention = self.attn(attn_input, positions, forward_batch, pass_idx=pass_idx)
         attention = self.attn_sconv(attention, positions, forward_batch)
         # ---- stock: mlp_input = state.mlp_input(...); messages.mix(...); self.mlp_norm(...)
-        mlp_input = _fused_mlp_input(self, state, attention, messages, mix)
+        if is_decode:
+            mlp_input = _fused_decode_mlp_input(self, state, attention, messages, decode_ops)
+        else:
+            mlp_input = _fused_mlp_input(self, state, attention, messages, mix)
         if mlp_input is None:
             mlp_input = state.mlp_input(self.layer_id, attention)
             if messages is not None:
@@ -214,7 +337,7 @@ def make_forward(module, stock_forward):
                 ),
             )
             return
-        if "sconvres" in CFG["levers"] and _sconv_residual_ok(self.mlp_sconv, mlp, attention, state, mix):
+        if (not is_decode) and "sconvres" in CFG["levers"] and _sconv_residual_ok(self.mlp_sconv, mlp, attention, state, mix):
             _sconv_residual(self, state, attention, mlp, forward_batch, mix, update_sconv_cache)
             return
         mlp = self.mlp_sconv(mlp, positions, forward_batch)

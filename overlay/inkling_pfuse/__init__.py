@@ -155,15 +155,17 @@ def install(levers=None, root=None):
     loop_norm = os.environ.get("INKLING_PFUSE_LOOP_NORM", "fused").strip().lower()
     if loop_norm not in ("fused", "stock"):
         raise RuntimeError(f"inkling_pfuse: INKLING_PFUSE_LOOP_NORM={loop_norm!r} must be fused or stock")
-    layer.CFG.update(levers=levers, min_rows=min_rows, loop_norm=loop_norm)
+    decode_raw = os.environ.get("INKLING_PFUSE_DECODE", "1").strip().lower()
+    decode_on = decode_raw not in ("0", "off", "false", "no", "none", "")
+    layer.CFG.update(levers=levers, min_rows=min_rows, loop_norm=loop_norm, decode=decode_on)
 
     def callback(module):
         layer.patch(module)
         STATE["applied"].append(f"layer@{layer.TARGET_MODULE}")
         if os.environ.get("INKLING_PFUSE_VERBOSE"):
-            _log(f"applied {','.join(levers)} to {layer.TARGET_MODULE}")
+            _log(f"applied {','.join(levers)} to {layer.TARGET_MODULE} (decode={int(decode_on)})")
 
     _hook.when_imported(layer.TARGET_MODULE, callback)
     STATE.update(installed=True, levers=levers)
-    _log(f"enabled {','.join(levers)} (min_rows={min_rows})")
+    _log(f"enabled {','.join(levers)} (min_rows={min_rows}, decode={int(decode_on)})")
     return levers
