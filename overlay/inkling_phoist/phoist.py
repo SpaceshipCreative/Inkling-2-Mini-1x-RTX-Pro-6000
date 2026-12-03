@@ -119,19 +119,25 @@ def loop_mix_hoisted(prep, layer, side, sources, addend, queries, normalize_valu
     bp, bi, mr, p34 = (t[layer] for t in prep[side])
     if norm_weights is not None:
         assert len(norm_weights) == nm
-        y = torch.empty((nm, tokens, D), dtype=torch.bfloat16, device=dev)
-    else:
-        y = torch.empty((nm, tokens, D), dtype=torch.float32, device=dev)
     if not tokens:
-        return y
-    sp = torch.empty((tokens, NSP, QP), dtype=torch.float32, device=dev)
-    si = torch.empty((tokens, QP), dtype=torch.float32, device=dev)
-    normed = torch.empty((nd, tokens, D), dtype=torch.bfloat16, device=dev)
-    add = addend if addend is not None else sources[0]
-    kt._stats_dest_kernel[(tokens,)](
-        tuple(sources), add, queries, normed, sp, si, tokens, mix.EPS_ATTN_RES, mix.EPS_CTRL,
-        nqs, QP, mix._qp(nqs), NSP, addend is not None, bool(normalize_values), D, mix.CH, nd,
-        num_warps=mix.MIX["row_warps"], enable_fp_fusion=False)
+        return torch.empty(
+            (nm, 0, D), dtype=torch.bfloat16 if norm_weights is not None else torch.float32, device=dev
+        )
+    from inkling_pfuse import prefill_ops
+
+    if prefill_ops.stats_dest_eligible(sources, addend, queries):
+        normed, sp, si = prefill_ops.stats_dest_prefill(
+            sources, addend, queries, mix.EPS_ATTN_RES, mix.EPS_CTRL, bool(normalize_values)
+        )
+    else:
+        sp = torch.empty((tokens, NSP, QP), dtype=torch.float32, device=dev)
+        si = torch.empty((tokens, QP), dtype=torch.float32, device=dev)
+        normed = torch.empty((nd, tokens, D), dtype=torch.bfloat16, device=dev)
+        add = addend if addend is not None else sources[0]
+        kt._stats_dest_kernel[(tokens,)](
+            tuple(sources), add, queries, normed, sp, si, tokens, mix.EPS_ATTN_RES, mix.EPS_CTRL,
+            nqs, QP, mix._qp(nqs), NSP, addend is not None, bool(normalize_values), D, mix.CH, nd,
+            num_warps=mix.MIX["row_warps"], enable_fp_fusion=False)
     split, bm, bn, bk = _down_tiles(tokens, dev)
     down_warps = 4
     if nm == 1 and tokens <= 8192 and not split:
@@ -144,9 +150,15 @@ def loop_mix_hoisted(prep, layer, side, sources, addend, queries, normalize_valu
         rank, kdim, split, bm, bn, bk, nm, nd, NBP, QP, qpm, D, 0, 3,
         num_warps=down_warps, num_stages=_stages(bk), enable_fp_fusion=False)
     wn = gain if norm_weights is None else torch.stack([w.reshape(D) for w in norm_weights])
+    if norm_weights is not None and prefill_ops.mix3_eligible(sources, addend, bank, gain, forget, wn, rank, nm, tokens):
+        return prefill_ops.mix3_norm_prefill(
+            sources, bank, sp, si, bp, bi, partials, p34, gain, forget, wn, shared, float(eps_norm)
+        )
+    y = torch.empty((nm, tokens, D), dtype=torch.bfloat16 if norm_weights is not None else torch.float32, device=dev)
     sfx = "" if norm_weights is not None else "f"
     bm1, bn1, warps1, stages1 = (mix.MIX[n + sfx] for n in ("bm1", "bn1", "warps1", "stages1"))
     split_d = 3 if (norm_weights is None and nm == 1 and tokens >= 512 and D % 3 == 0 and (D // 3) % bn1 == 0) else 1
+    add = addend if addend is not None else sources[0]
     kt._mix1_hoist_kernel[(nm * split_d, triton.cdiv(tokens, bm1))](
         tuple(sources), add, tuple(bank), sp, si, bp, bi, partials, p34, gain, forget, wn, y, tokens,
         float(eps_norm), nm, QP, NSP, NBP, addend is not None, shared, norm_weights is not None, gv, rank,

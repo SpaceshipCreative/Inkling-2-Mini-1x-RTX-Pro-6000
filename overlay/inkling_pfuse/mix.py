@@ -81,6 +81,18 @@ def resnorm(sources, addend, queries, weights, eps_norm, normalize_values, out=N
     assert queries.dtype == torch.float32 and queries.is_contiguous() and queries.shape[1] == D
     if out is not None:
         assert out.shape == (nq, tokens, D) and out.dtype == torch.bfloat16 and out.is_contiguous()
+    if (
+        tokens
+        and out is None
+        and nq in (1, 3)
+        and len(sources) <= 6
+        and D == 2304
+        and all(w.dtype == torch.bfloat16 and w.is_contiguous() and (w.data_ptr() & 7) == 0 for w in weights)
+    ):
+        from . import decode_ops, prefill_ops
+
+        if prefill_ops.enabled(sources[0].device) and prefill_ops._aligned_bf16((*sources, addend), 8):
+            return decode_ops.resnorm_decode(sources, addend, queries, weights, eps_norm, normalize_values)
     y = out if out is not None else torch.empty((nq, tokens, D), dtype=torch.bfloat16, device=sources[0].device)
     if tokens:
         if nq == 1 and D == 2304 and CH == 256:
