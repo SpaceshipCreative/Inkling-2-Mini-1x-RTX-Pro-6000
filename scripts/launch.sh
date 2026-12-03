@@ -34,7 +34,7 @@ MEM_FRACTION="${MEM_FRACTION:-0.86}"
 MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-1048576}"
 CONTEXT_LENGTH="${CONTEXT_LENGTH:-524288}"
 SWA_RATIO="${SWA_RATIO:-0.05}"  # ~52K SWA tokens at 1M global (~8 GiB); avoids multi-session SWA eviction (raise to 0.08-0.10 on dedicated GPU, or 0.025 if VRAM-tight)
-MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-4}"
+MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-8}"  # 8 concurrent agents (~0.40 GiB / 20,864 tok DFlash2 draft KV ring vs 0.22 GiB @ 4; VATTN + inkernel bias armed for c5-c8)
 MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-512}"
 # 7936 = 62 * 128 aligns all four major prefill subsystems (global attention 1488 CTAs = 7.91 waves,
 # pfuse loop_mix 744 CTAs = 3.96 waves, QKVR, and NVFP4 MoE) to RTX PRO 6000's 188 SMs instead of
@@ -73,7 +73,7 @@ INKLING_WIDE_MIN_M_KIND="${INKLING_WIDE_MIN_M_KIND:-qkvr=1}"         # qkvr=1 ro
 INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"               # default qkvr=96,wo=32,head=256 (keeping wo=32 beats fallback at c4)
 INKLING_WIDE_NARROW="${INKLING_WIDE_NARROW:-1}"                      # 1 = SM120 narrow-kBN + 2-kernel L2 split-K reduce (0 = stock wide128)
 INKLING_DFLASH_PCOPY_MIN_CTX="${INKLING_DFLASH_PCOPY_MIN_CTX:-8192}"  # minimum prompt tokens before prompt-copy drafts activate
-INKLING_DFLASH_HOT_N="${INKLING_DFLASH_HOT_N:-65536}"                 # hot-vocab rows for draft candidate head (32768..65536)
+INKLING_DFLASH_TAIL_SNAPSHOTS="${INKLING_DFLASH_TAIL_SNAPSHOTS:-16}"    # 2x prefix-tail snapshots for 8 concurrent agents
 DFCAP="${DFCAP:-}"                                 # opt-in verify cap policy (e.g. dfpolicy:/path/to/sm120.json or fixed:K)
 INKLING_NOEXP="${INKLING_NOEXP:-0}"                # opt-in (requires DFCAP): 1 = skip MoE expert reads on capped dead verify rows
 MM="${MM:-0}"                                      # opt-in (v2.9.8): 1 = multimodal image input on kv12s, 0 = text-only
@@ -207,12 +207,12 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_SCODES=1 \
   -e INKLING_SCODES_MAX_TOKENS=768 \
   -e INKLING_DFLASH_BYTES=mx8,mx8w,hot8 \
-  -e INKLING_DFLASH_HOT_N="$INKLING_DFLASH_HOT_N" \
+  -e INKLING_DFLASH_HOT_N="${INKLING_DFLASH_HOT_N:-65536}" \
   -e INKLING_DFLASH_CTX8="$DFLASH_CTX8" \
   -e INKLING_DRAFT_HOTVOCAB_FILE=/opt/inkling-overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json \
   -e INKLING_DFLASH_PREFIX_TAIL=2048 \
   -e INKLING_DFLASH_PREFIX_TAIL_MAX_INPUT=4096 \
-  -e INKLING_DFLASH_TAIL_SNAPSHOTS=8 \
+  -e INKLING_DFLASH_TAIL_SNAPSHOTS="$INKLING_DFLASH_TAIL_SNAPSHOTS" \
   -e INKLING_DFLASH_TAIL_DEFER=1 \
   -e INKLING_DFLASH_PCOPY=12 \
   -e INKLING_DFLASH_PCOPY_MIN_CTX="$INKLING_DFLASH_PCOPY_MIN_CTX" \

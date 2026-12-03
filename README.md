@@ -57,7 +57,7 @@ Measured on the identical [`bench/ab_compare.py`](bench/ab_compare.py) prompt su
 |---|---:|---:|---:|
 | **Global KV Capacity** | 524,288 tok | **1,048,576 tok** (`24.28 GiB`) | **2.0×** |
 | **Target SWA KV** | 52,352 tok (`8.00 GiB`) | **52,352 tok (`8.00 GiB`)** (`SWA_RATIO=0.05`) | 1.0× (`0.025` = `-4.0 GiB`) |
-| **Draft KV Pool** | `2.40 GiB` | **`0.22 GiB`** (`11,648` tok ring) | **-2.18 GiB** |
+| **Draft KV Pool** | `2.40 GiB` | **`0.40 GiB`** (`20,864` tok ring @ `c8`; `0.22 GiB` @ `c4`) | **-2.00 GiB** |
 | **Prefill CUDA Graphs** | ON (`7.31 GiB` @ 8K) | **ON (`7.64 GiB` @ 7936)** | 57 wave-aligned buckets |
 | **c1 Code (`T=0`, 256 tok)** | `236.9 tok/s` (`263.1` peak, 43 ms) | **`380.1 tok/s`** (**`427.7` peak**, 49 ms) | **+60.4% (1.60×; 1.63× peak)** |
 | **c1 Reasoning (`T=0.8`, 256 tok)** | `318.0 tok/s` (`324.0` peak, 52 ms) | **`528.3 tok/s`** (**`563.2` peak**, 47 ms) | **+66.1% (1.66×; 1.74× peak)** |
@@ -139,7 +139,7 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 | `MODEL_DIR` | `~/models/Inkling-2-Mini` | Target checkpoint path |
 | `DFLASH2_DIR` | `~/models/Inkling-2-Mini-DFlash2` | DFlash2 drafter path |
 | `CACHE_DIR` | `~/.cache/inkling2-mini` | Persistent JIT cache for compiled `sm_120` extensions |
-| `MAX_RUNNING_REQUESTS` | `4` | Set to `8` for higher concurrency (`INKLING_VATTN=1` is already armed for `bs > 4`) |
+| `MAX_RUNNING_REQUESTS` | `8` | 8 concurrent agents (~0.40 GiB / `20,864` tok DFlash2 draft KV ring + `16` tail snapshots; `INKLING_VATTN=1` & `KV12S_INKERNEL_BIAS=1` armed for `c5–c8`) |
 | `MAX_TOTAL_TOKENS` | `1048576` | Sized for shared-GPU use (~67 GiB). On a dedicated 96 GiB card, unset (`""`) or raise to `1800000+` |
 | `MEM_FRACTION` | `0.86` | Raise to `0.88` on a dedicated card |
 | `CONTEXT_LENGTH` | `524288` | Max per-request context (`KV12S_BF16_SCRATCH=auto` elides the ~2.03 GiB BF16 prefix scratch when direct MXFP8 covers `>= 128` tok) |
@@ -182,7 +182,7 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 | `INKLING_CERT_HEAD=1`, `INKLING_CERT_WIDE=1` | Certified 6-bit LM-head pre-screen with parallel prefetch + `MR=2` (`1.24–1.54×`, `90.1%` GDDR7 peak) |
 | `INKLING_VATTN=1` | Compact split-KV verify attention + Warp-0 SMEM `combine_gate_sink` (`3.02–7.80×`) + single-launch paired global `k_dynamic`/`v_dynamic` proj (`2.56×` @ `c4`) |
 | `INKLING_DFLASH_BYTES=mx8,mx8w,hot8` (`W8GEMV_SM120=1`) | SM120 zero-shuffle split-K MXFP8 across all 30/30 drafter linears (`1.37×`) + 64K FP8 hot-vocab head (`94.1%`) + SM120 `ctx8` dispatch |
-| `INKLING_DFLASH_PREFIX_TAIL=2048` + `SNAPSHOTS=8` + `DEFER=1` | Prevents empty-ring acceptance drops after prefix-cache hits + skips overwritten intermediate draft-KV-ring prefill chunks (`-48 ms` @ 117K) |
+| `INKLING_DFLASH_PREFIX_TAIL=2048` + `SNAPSHOTS=16` + `DEFER=1` | Prevents empty-ring acceptance drops after prefix-cache hits across 8 concurrent agents + skips overwritten intermediate draft-KV-ring prefill chunks (`-48 ms` @ 117K) |
 | `INKLING_DFLASH_PCOPY=12` (`MIN_CTX=8192`) | Prompt-copy n-gram drafts for long-context quoting |
 | `INKLING_PROMPT_TOUCH=1` | Fixes SGLang #53149 SWA prompt-checkpoint LRU eviction in multi-turn agent loops |
 | `INKLING_RSFIX=1` | Fixes FP32 rounding edge cases in sampled block verification and selector walks |
