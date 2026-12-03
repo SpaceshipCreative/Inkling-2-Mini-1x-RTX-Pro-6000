@@ -146,7 +146,7 @@ def sm120_eligible(pack, rows: int, device) -> bool:
     return _EXT is not None and sm120_supported(device) and _sm120_plan(pack, rows) is not None
 
 
-def linear_sm120(x, pack, bias=None, *, pdl: bool = True):
+def linear_sm120(x, pack, bias=None, *, pdl: bool = True, out=None):
     """x[..., K] (BF16) @ dequant(pack)^T (+ bias) -> BF16 [..., N] via SM120 zero-shuffle split-K kernels."""
     import torch
 
@@ -160,11 +160,22 @@ def linear_sm120(x, pack, bias=None, *, pdl: bool = True):
         x2 = x2.contiguous()
     if x2.data_ptr() % 16 != 0:
         x2 = x2.clone()
-    out = torch.empty((rows, pack.n), dtype=torch.bfloat16, device=x2.device)
+    out_direct = (
+        out is not None
+        and out.is_cuda
+        and out.device == x2.device
+        and out.dtype == torch.bfloat16
+        and out.dim() == 2
+        and out.shape == (rows, pack.n)
+        and out.stride(1) == 1
+        and (rows == 1 or (out.stride(0) % 2 == 0 and out.stride(0) >= pack.n))
+        and out.data_ptr() % 4 == 0
+    )
+    y = out if out_direct else torch.empty((rows, pack.n), dtype=torch.bfloat16, device=x2.device)
     kind, params = plan
     if kind == "narrow":
         mt, wk = params
-        _EXT.w8gemv_narrow_sm120(x2, pack.q, pack.scale, bias, out, pack.scale_kind, mt, wk, pdl)
+        _EXT.w8gemv_narrow_sm120(x2, pack.q, pack.scale, bias, y, pack.scale_kind, mt, wk, pdl)
     else:
         sk, wpc, mt = params
         idx = x2.device.index if x2.device.index is not None else torch.cuda.current_device()
@@ -172,8 +183,11 @@ def linear_sm120(x, pack, bias=None, *, pdl: bool = True):
         if sk > 1 and (ws is None or ws.numel() < sk * rows * pack.n):
             ws = torch.empty(max(SM120_WS_ELEMS, sk * rows * pack.n), dtype=torch.float32, device=x2.device)
             _SM120_WS[idx] = ws
-        _EXT.w8gemv_smem_sm120(x2, pack.q, pack.scale, bias, out, ws, pack.scale_kind, sk, wpc, mt, pdl)
-    return out.view(*lead, pack.n)
+        _EXT.w8gemv_smem_sm120(x2, pack.q, pack.scale, bias, y, ws, pack.scale_kind, sk, wpc, mt, pdl)
+    if out is not None and not out_direct:
+        out.copy_(y.view_as(out))
+        return out
+    return y if out_direct else y.view(*lead, pack.n)
 
 
 def cuda_flags(arch: str = "120a"):
