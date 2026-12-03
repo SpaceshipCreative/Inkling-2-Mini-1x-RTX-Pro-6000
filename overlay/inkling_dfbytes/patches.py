@@ -82,6 +82,10 @@ def build_hot(model, lm_head):
     del rows
     hot = HotPlane(ids64, pack, weight.data_ptr())
     STATE["hot_built"] += 1
+    if pack.scale_kind == 1 and weight.is_cuda:
+        from inkling_draftbytes import w8gemv
+
+        w8gemv.prepare_sm120(weight.device)
     _log(f"hot plane: {hot.n} of {limit} ids, {'BF16' if 'hot16' in STATE['opts'] else 'FP8 row'} "
          f"{pack.nbytes() / 1e6:.1f} MB")
     return hot
@@ -91,7 +95,11 @@ def hot_logits(h, pack):
     """[N, n_hot] BF16 logits of the hot plane. A BF16 pack runs in <= 64-row launches: the multi-row-block wide
     mode with a BF16 weight needs more shared memory than GB10 has (as in inkling_draftbytes.rnnhoist); rows are
     independent, so the chunking changes nothing numerically."""
-    _, ops, _, _, _ = _draftbytes()
+    _, ops, _, _, w8gemv = _draftbytes()
+    if h.is_cuda and h.dtype == torch.bfloat16 and w8gemv.sm120_eligible(pack, int(h.shape[0]), h.device):
+        out = w8gemv.linear_sm120(h, pack, None)
+        if out is not None:
+            return out
     if pack.scale_kind != 0 or h.shape[0] <= 64:
         return ops.w8_linear(h, pack, None, torch.bfloat16)
     out = torch.empty((h.shape[0], pack.n), dtype=torch.bfloat16, device=h.device)
@@ -162,6 +170,12 @@ def _mx8w_method_class(cls):
                 rows = x.numel() // x.shape[-1] if x.shape[-1] else 0
                 if 0 < rows <= STATE["mx8w_max_m"]:
                     STATE["mx8w_calls"] += 1
+                    from inkling_draftbytes import w8gemv
+
+                    if w8gemv.sm120_eligible(pack, rows, x.device):
+                        y = w8gemv.linear_sm120(x.reshape(rows, x.shape[-1]), pack, None)
+                        if y is not None:
+                            return y.view(*x.shape[:-1], pack.n)
                     y = b12x_linear(x.reshape(rows, x.shape[-1]), pack.q, sf)
                     return y.view(*x.shape[:-1], pack.n)
             return inner_apply(self, layer, x, bias)
@@ -197,7 +211,12 @@ def prepare_mx8w(linears):
     if n == 0:
         raise DfbytesFatal("inkling_dfbytes: mx8w found no b12x-eligible drafter linear")
     STATE["mx8w_linears"] = n
-    _log(f"mx8w: {n} of {len(linears)} drafter linears on b12x MXFP8 for rows 1..{STATE['mx8w_max_m']} "
+    first_dev = next((m._idb_w8.q.device for _, m in linears if getattr(m, "_idb_w8", None) is not None), None)
+    if first_dev is not None and first_dev.type == "cuda":
+        from inkling_draftbytes import w8gemv
+
+        w8gemv.prepare_sm120(first_dev)
+    _log(f"mx8w: {n} of {len(linears)} drafter linears on b12x/sm120 MXFP8 for rows 1..{STATE['mx8w_max_m']} "
          f"(the rest keep mx8; +{extra / 1e6:.1f} MB swizzled scales)")
 
 
