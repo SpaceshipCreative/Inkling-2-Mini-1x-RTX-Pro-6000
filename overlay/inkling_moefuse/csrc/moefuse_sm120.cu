@@ -573,86 +573,80 @@ struct FusedW2CombineEpilogue {
     auto thr_mma = tiled_mma.get_thread_slice(thread_idx);
     auto cD = make_identity_tensor(take<0, 2>(tile_shape_mnk));
     auto tCcD = thr_mma.partition_C(cD);
-    constexpr int kNumElems = decltype(size(accumulators))::value;
-    static_assert(kNumElems % 2 == 0);
+    constexpr int kMmaM = decltype(size<1>(accumulators))::value;
+    constexpr int kMmaN = decltype(size<2>(accumulators))::value;
+    bool const topk_is_8 = (params.top_k == 8);
+    auto div_topk = [&](int idx) __attribute__((always_inline)) {
+      return topk_is_8 ? (idx >> 3) : (idx / params.top_k);
+    };
 
     if constexpr (!kSwapAB) {
-      int prev_m = -1;
-      int tok_cached = -1;
-      float s_cached = 0.f;
-#pragma unroll
-      for (int i = 0; i < kNumElems; i += 2) {
-        auto coord = tCcD(i);
-        int const lm = int(get<0>(coord));
-        int const m = dim0_base + lm;
-        int const n = dim1_base + int(get<1>(coord));
-        if (lm != prev_m) {
-          prev_m = lm;
+      CUTE_UNROLL
+      for (int mi = 0; mi < kMmaM; ++mi) {
+        CUTE_UNROLL
+        for (int sub = 0; sub < 4; sub += 2) {
+          int const lm = int(get<0>(tCcD(sub, mi, 0)));
+          int const m = dim0_base + lm;
           if (m < M) {
             int const grow = m_offset + m;
-            s_cached = __fmul_rn(params.acc_amax[grow], expert_scale);
-            tok_cached = params.dst2src[grow] / params.top_k;
-          } else {
-            tok_cached = -1;
+            float const s_cached = __fmul_rn(params.acc_amax[grow], expert_scale);
+            int const tok_cached = div_topk(params.dst2src[grow]);
+            __nv_bfloat16* row_out = params.out_bf16 + static_cast<long long>(tok_cached) * N;
+            CUTE_UNROLL
+            for (int ni = 0; ni < kMmaN; ++ni) {
+              int const n = dim1_base + int(get<1>(tCcD(sub, mi, ni)));
+              if (n < N) {
+                __nv_bfloat162 v2 = __floats2bfloat162_rn(__fmul_rn(float(accumulators(sub, mi, ni)), s_cached),
+                                                          __fmul_rn(float(accumulators(sub + 1, mi, ni)), s_cached));
+                red_add_bf16x2(reinterpret_cast<__nv_bfloat162*>(row_out + n), v2);
+              }
+            }
           }
-        }
-        if (tok_cached >= 0 && n < N) {
-          __nv_bfloat162 v2 = __floats2bfloat162_rn(__fmul_rn(float(accumulators(i)), s_cached),
-                                                    __fmul_rn(float(accumulators(i + 1)), s_cached));
-          __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(
-              params.out_bf16 + static_cast<long long>(tok_cached) * N + n);
-          red_add_bf16x2(dst, v2);
         }
       }
     } else {
       // Swapped problem: M = N_hidden, N = m_expert; dim0 = hidden col n, dim1 = routed row m.
       // SM80_16x8_Row CLayout places (n_even, m0..m0+1) in lane and (n_even+1, m0..m0+1) in lane^4.
+      // Hoist (tok0, tok1, s0, s1) ONCE per ni (8-16x instead of 64x) to eliminate I-cache thrashing.
       int const N_hidden = M;
       int const M_rows = N;
-      int prev_lm = -1;
-      int tok0 = -1, tok1 = -1;
-      float s0 = 0.f, s1 = 0.f;
-#pragma unroll
-      for (int i = 0; i < kNumElems; i += 2) {
-        auto coord = tCcD(i);
-        int const ln = int(get<0>(coord));
-        int const lm0 = int(get<1>(coord));
-        int const n = dim0_base + ln;
+      bool const is_odd = (int(get<0>(tCcD(0, 0, 0))) & 1) != 0;
+      CUTE_UNROLL
+      for (int ni = 0; ni < kMmaN; ++ni) {
+        int const lm0 = int(get<1>(tCcD(0, 0, ni)));
         int const m0 = dim1_base + lm0;
-        if (lm0 != prev_lm) {
-          prev_lm = lm0;
-          if (m0 < M_rows) {
-            int const g0 = m_offset + m0;
-            s0 = __fmul_rn(params.acc_amax[g0], expert_scale);
-            tok0 = params.dst2src[g0] / params.top_k;
-          } else {
-            tok0 = -1;
-            s0 = 0.f;
-          }
-          if (m0 + 1 < M_rows) {
-            int const g1 = m_offset + m0 + 1;
-            s1 = __fmul_rn(params.acc_amax[g1], expert_scale);
-            tok1 = params.dst2src[g1] / params.top_k;
-          } else {
-            tok1 = -1;
-            s1 = 0.f;
-          }
+        int tok0 = -1, tok1 = -1;
+        float s0 = 0.f, s1 = 0.f;
+        if (m0 < M_rows) {
+          int const g0 = m_offset + m0;
+          s0 = __fmul_rn(params.acc_amax[g0], expert_scale);
+          tok0 = div_topk(params.dst2src[g0]);
         }
-        bool const valid_n = n < N_hidden;
-        float const f0 = (tok0 >= 0 && valid_n) ? __fmul_rn(float(accumulators(i)), s0) : 0.f;
-        float const f1 = (tok1 >= 0 && valid_n) ? __fmul_rn(float(accumulators(i + 1)), s1) : 0.f;
-        bool const is_odd = (ln & 1) != 0;
-        float const send = is_odd ? f0 : f1;
-        float const recv = __shfl_xor_sync(0xffffffffu, send, 4);
-        float const lo_v = is_odd ? recv : f0;
-        float const hi_v = is_odd ? f1 : recv;
+        if (m0 + 1 < M_rows) {
+          int const g1 = m_offset + m0 + 1;
+          s1 = __fmul_rn(params.acc_amax[g1], expert_scale);
+          tok1 = div_topk(params.dst2src[g1]);
+        }
         int const my_tok = is_odd ? tok1 : tok0;
-        int const even_n = n & ~1;
-        if (my_tok >= 0 && even_n + 1 < N_hidden) {
-          __nv_bfloat162 v2 = __floats2bfloat162_rn(lo_v, hi_v);
-          __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(
-              params.out_bf16 + static_cast<long long>(my_tok) * N_hidden + even_n);
-          red_add_bf16x2(dst, v2);
+        __nv_bfloat16* row_out = (my_tok >= 0) ? (params.out_bf16 + static_cast<long long>(my_tok) * N_hidden) : nullptr;
+        CUTE_UNROLL
+        for (int mi = 0; mi < kMmaM; ++mi) {
+          CUTE_UNROLL
+          for (int sub = 0; sub < 4; sub += 2) {
+            int const n = dim0_base + int(get<0>(tCcD(sub, mi, ni)));
+            bool const valid_n = n < N_hidden;
+            float const f0 = (tok0 >= 0 && valid_n) ? __fmul_rn(float(accumulators(sub, mi, ni)), s0) : 0.f;
+            float const f1 = (tok1 >= 0 && valid_n) ? __fmul_rn(float(accumulators(sub + 1, mi, ni)), s1) : 0.f;
+            float const send = is_odd ? f0 : f1;
+            float const recv = __shfl_xor_sync(0xffffffffu, send, 4);
+            float const lo_v = is_odd ? recv : f0;
+            float const hi_v = is_odd ? f1 : recv;
+            int const even_n = n & ~1;
+            if (row_out != nullptr && even_n + 1 < N_hidden) {
+              __nv_bfloat162 v2 = __floats2bfloat162_rn(lo_v, hi_v);
+              red_add_bf16x2(reinterpret_cast<__nv_bfloat162*>(row_out + even_n), v2);
+            }
+          }
         }
       }
     }
