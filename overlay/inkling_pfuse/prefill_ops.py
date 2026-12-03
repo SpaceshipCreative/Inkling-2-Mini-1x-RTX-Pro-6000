@@ -11,6 +11,23 @@ _ENABLED = os.environ.get("INKLING_PFUSE_CUDA_PREFILL", "1").strip().lower() not
 _EXT = None
 _PDL = None
 _TMP_FP32 = {}
+_CHUNK_ROWS = {}
+
+
+def _max_chunk_rows(device):
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _CHUNK_ROWS.get(idx)
+    if cached is not None:
+        return cached
+    props = torch.cuda.get_device_properties(idx)
+    sms = int(props.multi_processor_count)
+    l2_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
+    bytes_per_64rows = 3 * 64 * D * 4
+    l2_tiles = int((l2_bytes * 45 // 100) // bytes_per_64rows) if l2_bytes > 0 else 31
+    wave_tiles = max(4, sms // 6)
+    rows = max(4, min(31, l2_tiles, wave_tiles)) * 64
+    _CHUNK_ROWS[idx] = rows
+    return rows
 
 
 def enabled(device):
@@ -34,12 +51,13 @@ def ensure_loaded():
 
 
 def _tmp_fp32_buf(device, tokens):
-    rows = min(tokens, MAX_CHUNK_ROWS)
+    cap_rows = _max_chunk_rows(device)
+    rows = min(tokens, cap_rows)
     stream = torch.cuda.current_stream(device).cuda_stream
     key = (device.index, stream)
     buf = _TMP_FP32.get(key)
     if buf is None or buf.size(1) < rows:
-        alloc_rows = max(rows, MAX_CHUNK_ROWS)
+        alloc_rows = max(rows, cap_rows)
         buf = torch.empty((3, alloc_rows, D), dtype=torch.float32, device=device)
         if not torch.cuda.is_current_stream_capturing():
             _TMP_FP32[key] = buf

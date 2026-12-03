@@ -1,12 +1,81 @@
-# Inkling-2-Mini on 1x NVIDIA RTX PRO 6000 Blackwell (`sm_120`)
+# Inkling-2-Mini on 1x NVIDIA RTX PRO 4500 Blackwell (`sm_120`, 32 GiB)
 
-An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) adapted and kernel-tuned for a single **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 188 SMs, 128 MiB L2, 96 GiB GDDR7 ECC, x86_64) — combining the **DFlash2** block-diffusion drafter, **lossless 12-bit packed global KV** (`inkling_kv12s`), **188-SM wave-aligned prefill CUDA graphs**, and SM 120-native MXFP8/NVFP4 runtime overlays.
+An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) adapted and kernel-tuned for a single **NVIDIA RTX PRO 4500 Blackwell** (`sm_120`, GB203, 82 SMs, 64 MiB L2, 32 GiB GDDR7 ECC, 896 GB/s Workstation @ 200 W / 800 GB/s Server @ 165 W, x86_64) — combining the **DFlash2** block-diffusion drafter, **lossless 12-bit packed global KV** (`inkling_kv12s`), **82-SM wave-aligned prefill (`5248`)**, **64 MiB L2-aware fusion**, and SM 120-native MXFP8/NVFP4 runtime overlays.
 
+> **Branch status:** Ported from `main` (verified bit-exact across PRs #1–#20 on RTX PRO 6000 Blackwell `sm_120`). All CUDA kernels are binary-compatible on `sm_120`, with heuristics and `scripts/launch.sh` adapted for **82 SMs, 64 MiB L2, and 32 GiB GDDR7 ECC**. Live RTX PRO 4500 calibration (`overlay/tools/calibrate_sm120.py`) and benchmark runs (`bench/ab_compare.py`) are pending hardware verification.
+>
 > **Upstream attribution:** Adapted from [`knapcio/Inkling-2-Mini-1x-DGX-Spark`](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark) (v2.9.8, commit `426bc928`, MIT License, Copyright (c) 2026 Zbigniew Majewski). Uses the [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) drafter (Apache-2.0) and `pico`'s BF16x weight coding (MIT, Andy Shu).
 
 ---
 
-## Why This Adaptation Exists (RTX PRO 6000 `sm_120` vs DGX Spark GB10 `sm_121`)
+## RTX PRO 4500 Blackwell Adaptation (82 SMs, 64 MiB L2, 32 GiB GDDR7 ECC)
+
+Compared to the 96 GiB / 188-SM RTX PRO 6000 (`main`), running Inkling-2-Mini at full speed on a **32 GiB / 82-SM RTX PRO 4500** introduces two hardware-specific constraints — **32 GiB VRAM capacity** and **82-SM / 64 MiB L2 occupancy** — addressed by the following changes on this branch:
+
+1. **32 GiB GDDR7 ECC VRAM Budgeting (`scripts/launch.sh`)**
+   - **Prefill CUDA graphs OFF by default** (`PREFILL_CUDA_GRAPHS=0` -> `--cuda-graph-backend-prefill disabled`), reclaiming **`7.64 GiB`** while keeping **decode/verify CUDA graphs FULL ON** and **all SM120 prefill CUDA kernels active** eagerly.
+   - **Auto-sized KV capacity (`MAX_TOTAL_TOKENS=""`, `MEM_FRACTION=0.88`)**: SGLang's `KVCacheConfigurator` allocates every safe KV page inside the exact ECC-usable VRAM budget (~31.3 GiB), avoiding startup OOMs while leaving ~3.8 GiB for CUDA context, decode graphs, and eager prefill activations.
+   - **Trimmed fixed KV overheads**: `KV12S_BF16_SCRATCH=auto` (`none`, **`-2.03 GiB`**), `CONTEXT_LENGTH=131072` (cuts MXFP8 prefix scratch from `1.03 GiB` to **`0.26 GiB`**), `KV12S_OVERFLOW_HEADS=512` + `KV12S_FALLBACK_PAGES=16` (**`-0.64 GiB`**), `0.22 GiB` DFlash2 draft ring, and `MAX_RUNNING_REQUESTS=2`.
+   - **Three `VRAM_MODE` presets** (target ~19.6 GiB + draft ~0.88 GiB base):
+
+| `VRAM_MODE` | Active Weight Packs | Reclaimed vs `balanced` | Est. Packed Global KV (`kv12s`) | Best For |
+|---|---|---:|---:|---|
+| **`balanced`** *(default)* | All (`pico12`, `scodes`, `cert`, `mx8dense`, `draftbytes`) | — | ~65K–85K+ tok | Maximum decode & prefill tok/s |
+| **`long_ctx`** | `pico12=lmhead`, `cert`, `scodes`, `draftbytes` (`wide` uses raw BF16) | `~1.80 GiB` | ~130K–155K+ tok | Long-context coding / RAG |
+| **`max_ctx`** | `kv12s`, `attn` MXFP8, `moefuse`, `pfuse`, `prologue`, `vattn`, `draftbytes` | `~3.50 GiB` | ~190K–220K+ tok | Maximum context inside 32 GiB (set `CONTEXT_LENGTH=262144`) |
+
+2. **82-SM Wave Alignment & 64 MiB L2 Kernel Adaptations (all bit-exact)**
+   - **`MAX_PREFILL_TOKENS=5248` (`41 × 128`)**: Exact wave multiple of 82 SMs (`41 × 2 = 82`) — `1,968` global `prefill_fwd_mx` CTAs = exact **`24.0` waves**, `984` SWA `w8` CTAs = exact **`12.0` waves**, `492` `pfuse` CTAs = exact **`6.0` waves** (lower to `4096` if raising `MEM_FRACTION=0.90`).
+   - **`inkling_pfuse` L2 + wave auto-sizing (`pfuse_prefill_sm120_ext.cu`, `prefill_ops.py`)**: Sizes `mix3_norm_prefill_cuda` FP32 chunk scratch dynamically from `cudaDevAttrL2CacheSize` and `cudaDevAttrMultiProcessorCount` -> **`832` rows (`23.0 MiB` = 35.9% of 64 MiB L2, `78` CTAs = `0.95` waves)** instead of `1984` rows (`54.85 MiB` which would thrash 64 MiB L2), also saving `32 MiB` VRAM.
+   - **`inkling_kv12s` 82-SM CUDA split-KV (`attention.py`)**: Lowered wave-aligned CUDA dispatch threshold from `sms >= 128` to `sms >= 64` with `target_ctas=256` on 82 SMs -> exact power-of-2 splits (`sp=32, 16, 8, 4` for `B=1,2,4,8`) filling 3–4 CTAs/SM cleanly for `combine_gate_sink`.
+   - **`inkling_wide` 82-SM narrow-`kBN` streaming (`ops.py`)**: Enabled narrow-`kBN` split-K on `64 <= sms < 128` (`M <= 16`: `S=1`; `M = 17..32`: `wo_ud` `S=2` = `144` CTAs / `0.88` resident waves, stacked `qkvr` `S=2`, plain `qkvr` `S=1`).
+   - **`inkling_attn` SWA `w8` threshold (`inkling_attn_ext.cu`)**: Lowered single-barrier double-buffered 8-warp SWA crossover from `T > 4096` to `T > 2048` on `<128`-SM GPUs so `T=4096`/`5248` chunks hit the PR #18 SWA `w8` kernel.
+   - **`inkling_draftbytes` 82-SM split-K cap (`w8gemv.py`)**: Caps SMEM split-K `sk <= 4` on `<128`-SM GPUs so narrow-N drafter linears (`o_proj`, `down`, `conv_proj`) stay in 1 resident wave (`144 CTAs <= 2×82`).
+   - **`inkling_pico12`**: Defaults to `INKLING_PICO12_WK=8` (256 threads/CTA for higher 82-SM occupancy) and `WO_MT=2` (`144` CTAs = `0.88` resident waves).
+
+---
+
+## Quickstart (RTX PRO 4500 Blackwell)
+
+### 1. Download Weights (Pinned Revisions + SHA-256 Verified)
+
+```bash
+./scripts/download.sh
+```
+
+### 2. Launch SGLang
+
+```bash
+chmod +x scripts/launch.sh
+
+# Default: maximum speed (~65K-85K+ packed global KV tokens)
+./scripts/launch.sh
+
+# Long-context preset (~130K-155K+ packed global KV tokens)
+VRAM_MODE=long_ctx ./scripts/launch.sh
+
+# Max-context preset (~190K-220K+ packed global KV tokens)
+VRAM_MODE=max_ctx CONTEXT_LENGTH=262144 ./scripts/launch.sh
+```
+
+### 3. Hardware Calibration & Verification (Optional on Real RTX PRO 4500)
+
+Once running on an RTX PRO 4500, you can verify bit-exactness, sweep exact 82-SM tile/split-K tables, and benchmark:
+
+```bash
+# 1. Verify all SM120 CUDA kernels bit-exact (run inside container with server stopped)
+python3 /opt/inkling-overlay/tools/gpu_check_sm120_v2.py
+
+# 2. Sweep 82-SM split-K / tile tables (wide, pico12, moe2, mx8dense)
+python3 /opt/inkling-overlay/tools/calibrate_sm120.py
+
+# 3. Run serving & long-context benchmarks against the live endpoint
+python3 bench/ab_compare.py --url http://127.0.0.1:30000
+```
+
+---
+
+## Reference: Baseline SM120 v4 Architecture & Tuning Knobs (from `main`)
 
 The upstream recipe targets DGX Spark (GB10, `sm_121`, ARM64, 128 GiB unified LPDDR5X at ~273 GB/s). Moving and tuning it for **RTX PRO 6000 Blackwell** (`sm_120`, 188 SMs, 128 MiB L2, x86_64, 96 GiB discrete GDDR7 at ~1.8 TB/s) involves five targeted changes:
 

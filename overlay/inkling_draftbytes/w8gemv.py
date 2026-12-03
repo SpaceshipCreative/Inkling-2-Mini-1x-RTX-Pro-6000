@@ -27,6 +27,7 @@ MAX_ROWS = 16
 _EXT = None
 _SM120_WS: dict[int, object] = {}
 _SM120_OK: dict[int, bool] = {}
+_SM_COUNTS: dict[int, int] = {}
 INFO: dict = {}
 
 # (N, K) -> cfg, from the GB10 microbenchmark (2026-11-22); other shapes: DEFAULT_CFG
@@ -87,7 +88,18 @@ def sm120_pack_eligible(pack) -> bool:
     return False
 
 
-def _sm120_plan(pack, rows: int):
+def _device_sms(device) -> int:
+    import torch
+
+    idx = device.index if getattr(device, "index", None) is not None else torch.cuda.current_device()
+    sms = _SM_COUNTS.get(idx)
+    if sms is None:
+        sms = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+        _SM_COUNTS[idx] = sms
+    return sms
+
+
+def _sm120_plan(pack, rows: int, sms: int = 188):
     """Return (kind, args) for SM120 fast path where it beats b12x / Triton / old w8gemv, else None.
 
     Verified cold-L2 CUDA-graphed SM120 winners on RTX PRO 6000 (0.000000 cosine error vs FP32 dequant ref):
@@ -96,6 +108,8 @@ def _sm120_plan(pack, rows: int):
       - qkv (6144x2304): narrow(1,8) @ M<=8 (18.4us), b12x @ M=9..32 (18.4us)
       - gate_up (13824x2304): narrow(1,8) @ M<=8, narrow(2,4) @ M=9..16 (30.7us), b12x @ M=17..32
       - hot8 (16384x2304 FP8 row-scaled): 1.01x-1.24x vs Triton across M=1..64
+    On <128 SM SM120 GPUs (RTX PRO 4500, 82 SMs), cap smem split-K to sk<=4 so narrow-N linears
+    stay within 1 resident wave (144 CTAs <= 2*82) without extra split-K reduction traffic.
     """
     from .quant import SCALE_E8M0, SCALE_FP32
 
@@ -103,20 +117,21 @@ def _sm120_plan(pack, rows: int):
         return None
 
     n, k = pack.n, pack.k
+    sk_cap = 6 if sms >= 128 else 4
     if pack.scale_kind == SCALE_E8M0 and pack.group == 32:
         if n <= 2304 and k >= 4096:
             if rows <= 8:
-                return ("narrow", (1, 8)) if k <= 4096 else ("smem", (6, 8, 1))
+                return ("narrow", (1, 8)) if k <= 4096 else ("smem", (min(6, sk_cap), 8, 1))
             if rows <= 16:
-                return ("smem", (4 if k <= 4096 else 5, 8, 1))
+                return ("smem", (min(4 if k <= 4096 else 5, sk_cap), 8, 1))
             if rows <= 32:
-                return ("smem", (5, 4, 2))
+                return ("smem", (min(5, sk_cap), 4, 2))
             return None
         if n <= 1024:
             if rows <= 8:
                 return ("narrow", (1, 8)) if n < 1024 else ("narrow", (1, 4))
             if rows <= 32:
-                return ("smem", (6 if n < 1024 else 4, 4, 1))
+                return ("smem", (min(6 if n < 1024 else 4, sk_cap), 4, 1))
             return None
         if rows <= 8:
             return ("narrow", (1, 8))
@@ -143,7 +158,7 @@ def _sm120_plan(pack, rows: int):
 
 
 def sm120_eligible(pack, rows: int, device) -> bool:
-    return _EXT is not None and sm120_supported(device) and _sm120_plan(pack, rows) is not None
+    return _EXT is not None and sm120_supported(device) and _sm120_plan(pack, rows, _device_sms(device)) is not None
 
 
 def linear_sm120(x, pack, bias=None, *, pdl: bool = True, out=None):
@@ -153,7 +168,7 @@ def linear_sm120(x, pack, bias=None, *, pdl: bool = True, out=None):
     lead = x.shape[:-1]
     x2 = x.reshape(-1, x.shape[-1])
     rows = int(x2.shape[0])
-    plan = _sm120_plan(pack, rows)
+    plan = _sm120_plan(pack, rows, _device_sms(x2.device))
     if plan is None:
         return None
     if x2.stride(-1) != 1 or (rows > 1 and (x2.stride(0) % 8 != 0 or x2.stride(0) < x2.shape[1])):

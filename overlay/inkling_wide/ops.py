@@ -91,6 +91,14 @@ def choose_split(n, k, m, kind=None, stacked=False):
         if kind == "wo":
             return max(1, min(6, nb))
         return max(1, min(2, nb))
+    if SET.narrow and SET.sms >= 64 and m <= 32 and kind in ("qkvr", "wo"):
+        # 82-SM SM120 GPUs (RTX PRO 4500): M<=16 stays 1-kernel in-CTA streaming; M=17..32 uses S=2 on
+        # wo_ud (144 CTAs = 0.88 resident waves @ 2 CTAs/SM) and stacked qkvr (270 CTAs), S=1 on plain qkvr.
+        if m <= 16:
+            return 1
+        if kind == "wo" or stacked:
+            return max(1, min(2, nb))
+        return 1
     nblk = -(-n // BLOCK_N)
     if nblk >= SET.sms:
         return 1

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Inkling-2-Mini on SGLang — adapted for 1x NVIDIA RTX PRO 6000 Blackwell (sm_120, 96 GiB GDDR7).
-# Adapted from knapcio/Inkling-2-Mini-1x-DGX-Spark (v2.9.8, commit 426bc92):
+# Inkling-2-Mini on SGLang — adapted for 1x NVIDIA RTX PRO 4500 Blackwell (sm_120, 82 SMs, 64 MiB L2, 32 GiB GDDR7 ECC).
+# Adapted from main (RTX PRO 6000 sm_120 v4, PRs #1-#20) and upstream knapcio/Inkling-2-Mini-1x-DGX-Spark (v2.9.8):
 #   - DFlash2 block-diffusion drafter (incoai/Inkling-2-Mini-DFlash2, sha256-verified on start)
-#   - Lossless 12-bit packed global KV store (inkling_kv12s, static pools, shared verify settle, prefill CUDA graphs ON)
-#   - SM 120-ported + SM 120-tuned speed overlays (prefill, pfuse/hoist, prologue, attn+gate+MXFP8-PV,
-#     mx8dense, moefuse, moe2, pico12, wide, cert, scodes, vattn, dfbytes, dftail, pcopy, ptouch, rsfix, mm)
+#   - Lossless 12-bit packed global KV store (inkling_kv12s, static pools, batched LaneGroup settle, BF16 scratch elided)
+#   - 32 GiB GDDR7 ECC VRAM budget: prefill CUDA graphs OFF by default (-7.64 GiB) with decode/verify graphs FULL ON,
+#     auto-sized KV pools via MEM_FRACTION, trimmed kv12s side arenas, and 3 VRAM_MODE presets (balanced|long_ctx|max_ctx)
+#   - 82-SM wave-aligned prefill (5248 = 41*128 -> exact 24.0 global / 12.0 SWA / 6.0 pfuse waves) & 64 MiB L2 tiling
 #   - Opt-in multimodal image input (MM=1) supported on inkling_kv12s with inkling_mm bounds (default MM=0 text-only)
 set -euo pipefail
 
@@ -25,65 +26,105 @@ PORT="${PORT:-30000}"
 RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
 GPU_DEVICE="${GPU_DEVICE:-all}"
 
-# Memory & concurrency defaults:
-# - Default MAX_TOTAL_TOKENS=1048576 + MEM_FRACTION=0.86 fits comfortably (~65 GiB total) even on a
-#   shared 96 GiB RTX PRO 6000 alongside ~24 GiB of co-resident models, leaving ~7.7 GiB free.
-# - On a dedicated 96 GiB RTX PRO 6000, you can leave MAX_TOTAL_TOKENS="" (or raise to 1800000+)
-#   and set MEM_FRACTION=0.88 for ~1.8M+ lossless packed global KV tokens.
-MEM_FRACTION="${MEM_FRACTION:-0.86}"
-MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-1048576}"
-CONTEXT_LENGTH="${CONTEXT_LENGTH:-524288}"
-SWA_RATIO="${SWA_RATIO:-0.05}"  # ~52K SWA tokens at 1M global (~8 GiB); avoids multi-session SWA eviction (raise to 0.08-0.10 on dedicated GPU, or 0.025 if VRAM-tight)
-MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-4}"
-MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-512}"
-# 7936 = 62 * 128 aligns all four major prefill subsystems (global attention 1488 CTAs = 7.91 waves,
-# pfuse loop_mix 744 CTAs = 3.96 waves, QKVR, and NVFP4 MoE) to RTX PRO 6000's 188 SMs instead of
-# spilling into a tiny 9th/5th straggler wave at 8192.
-MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-7936}"
-PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-4 8 12 16 20 24 28 32 48 64 80 96 112 128 144 160 176 192 208 224 240 256 288 320 352 384 416 448 480 512 576 640 704 768 832 896 960 1024 1280 1536 1792 2048 2304 2560 2816 3072 3328 3584 3968 4608 5120 5632 6144 6656 7168 7680 7936}"
+# 32 GiB GDDR7 ECC VRAM profile (RTX PRO 4500 Workstation 200 W / Server 165 W):
+#   - VRAM_MODE=balanced (default): all SM120 speed overlays ON (~24.4 GiB weights+packs), prefill graphs OFF,
+#     auto-sized KV (~65K-85K+ packed global tokens inside 32 GiB) for maximum decode & prefill tok/s.
+#   - VRAM_MODE=long_ctx: drops dense pico12 (-1.17 GiB, keeps lmhead for inkling_cert) and mx8dense (-0.63 GiB),
+#     reclaiming ~1.8 GiB for ~130K-155K+ packed global tokens while keeping kv12s, attn MXFP8, moefuse, scodes,
+#     pfuse, prologue, cert, vattn, wide (raw BF16), and draftbytes active.
+#   - VRAM_MODE=max_ctx: additionally disables pico12/cert/scodes (~3.5 GiB reclaimed) for ~190K-220K+ packed global tokens.
+VRAM_MODE="${VRAM_MODE:-balanced}"
+MEM_FRACTION="${MEM_FRACTION:-0.88}"      # ~27.5 GiB static on 31.3 GiB usable ECC VRAM, leaving ~3.8 GiB for eager prefill + decode graphs
+MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-}"  # empty = auto-sized by SGLang to exact MEM_FRACTION budget (avoids 32 GiB startup OOM)
+CONTEXT_LENGTH="${CONTEXT_LENGTH:-131072}"  # keeps kv12s MXFP8 prefix scratch at ~0.26 GiB (raise to 262144 with VRAM_MODE=max_ctx)
+SWA_RATIO="${SWA_RATIO:-0.05}"            # proportional SWA pool (~4K-8K SWA tokens); lower to 0.03 if pushing single-request context
+MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-2}"  # right-sized for 32 GiB VRAM & 82 SMs (raise to 4 in long_ctx/max_ctx)
+MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-128}"
+# 5248 = 41 * 128 is the exact 82-SM wave multiple (41 * 2 = 82):
+#   - global prefill_fwd_mx (BM=64): 1,968 CTAs = exact 24.0 waves
+#   - SWA prefill_fwd w8 (BM=128):     984 CTAs = exact 12.0 waves
+#   - pfuse mix3 (kMaxChunk=832):       78 CTAs = 0.95 waves (23.0 MiB FP32 scratch inside 64 MiB L2)
+# Lower to 4096 if running with higher MEM_FRACTION (0.90) or tighter dynamic VRAM headroom.
+MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-5248}"
+# Prefill CUDA graphs cost ~7.64 GiB on 96 GiB cards and are disabled by default on 32 GiB (all SM120 prefill
+# kernels still run at full speed eagerly; decode/verify CUDA graphs remain FULL ON). Set PREFILL_CUDA_GRAPHS=1
+# only if you want small-bucket prefill graphs at the expense of KV capacity.
+PREFILL_CUDA_GRAPHS="${PREFILL_CUDA_GRAPHS:-0}"
+PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-4 8 16 32 64 128 256 512 1024}"
 MAX_JOBS="${MAX_JOBS:-8}"
-# Upstream v2.9.5-v2.9.8 + SM120 v2 kernel & calibration knobs (override any env var to A/B test):
-KV12S_SETTLE="${KV12S_SETTLE:-batch}"              # batch (LaneGroup: 3 launches vs 24, -567us/step, bit-exact), shared, or 0
-KV12S_INKERNEL_BIAS="${KV12S_INKERNEL_BIAS:-1}"    # 1 = in-kernel rel_bias in global kv12s verify at c5+ (zero cost at c1-c4 when VATTN_BIAS_MIN_TOKENS=33)
-VATTN_BIAS_MIN_TOKENS="${VATTN_BIAS_MIN_TOKENS:-33}"  # keep >=33: c1-c4 (<=32 tok) stay on fast fused attention_prologue; c5+ use in-kernel bias
-KV12S_CUDA="${KV12S_CUDA:-1}"                      # 1 = native SM120 CUDA bit-exact split-KV decode kernel (0 = Triton fallback)
-KV12S_SPLIT_MULT="${KV12S_SPLIT_MULT:-2}"          # split-KV SM multiplier (2=measured optimal on 188 SMs)
-KV12S_BLOCK_N="${KV12S_BLOCK_N:-0}"                # 0=stock(32, required for SM120 CUDA kernel); set 64 with KV12S_CUDA=0 for Triton BN=64
-KV12S_BF16_SCRATCH="${KV12S_BF16_SCRATCH:-auto}"   # auto ('none' when MXFP8_QK+DIRECT covers >=128 tok, reclaiming 2.03 GiB), full, k_only, or none
-INKLING_ATTN_MXFP8_MIN_Q="${INKLING_ATTN_MXFP8_MIN_Q:-128}"  # aligns with PREFILL_SCRATCH_MIN_TOKENS=128 so all scratch buckets use direct MXFP8
-INKLING_MOEFUSE_COMBINE_MIN_TOKENS="${INKLING_MOEFUSE_COMBINE_MIN_TOKENS:-769}"  # closes 769..1023 dead zone above INKLING_SCODES_MAX_TOKENS=768
-INKLING_MX8DENSE_MIN_SINGLE="${INKLING_MX8DENSE_MIN_SINGLE:-}"      # optional SM120 override from calibrate_sm120.py --only mx8dense
-INKLING_MX8DENSE_MIN_SPLIT_QR="${INKLING_MX8DENSE_MIN_SPLIT_QR:-}"  # optional hybrid 3-source ([q|rest] MXFP8 + k/v BF16 cuBLAS) cutoff
+# SM120 v4 kernel & 82-SM calibration knobs (override any env var to A/B test):
+KV12S_SETTLE="${KV12S_SETTLE:-batch}"              # batch (LaneGroup: 3 launches vs 24, bit-exact), shared, or 0
+KV12S_INKERNEL_BIAS="${KV12S_INKERNEL_BIAS:-1}"    # 1 = in-kernel rel_bias in global kv12s verify at c5+ (zero cost at c1-c4)
+VATTN_BIAS_MIN_TOKENS="${VATTN_BIAS_MIN_TOKENS:-33}"  # keep >=33: c1-c4 stay on fast fused attention_prologue
+KV12S_CUDA="${KV12S_CUDA:-1}"                      # 1 = native SM120 CUDA bit-exact split-KV decode kernel (256-CTA 82-SM waves)
+KV12S_SPLIT_MULT="${KV12S_SPLIT_MULT:-2}"          # fallback split-KV SM multiplier when KV12S_CUDA=0
+KV12S_BLOCK_N="${KV12S_BLOCK_N:-0}"                # 0=stock(32, required for SM120 CUDA kernel)
+KV12S_OVERFLOW_HEADS="${KV12S_OVERFLOW_HEADS:-512}"  # trimmed from 2048 for 32 GiB (-0.64 GiB arena savings; 0 overflows observed @ 240K)
+KV12S_FALLBACK_PAGES="${KV12S_FALLBACK_PAGES:-16}"   # trimmed from 64 for 32 GiB
+KV12S_BF16_SCRATCH="${KV12S_BF16_SCRATCH:-auto}"   # auto ('none' when MXFP8_QK+DIRECT covers >=128 tok, reclaiming ~2.03 GiB)
+INKLING_ATTN_MXFP8_MIN_Q="${INKLING_ATTN_MXFP8_MIN_Q:-128}"  # aligns with PREFILL_SCRATCH_MIN_TOKENS=128
+INKLING_MOEFUSE_COMBINE_MIN_TOKENS="${INKLING_MOEFUSE_COMBINE_MIN_TOKENS:-769}"  # closes 769..1023 dead zone above SCODES_MAX_TOKENS=768
+INKLING_MX8DENSE_MIN_SINGLE="${INKLING_MX8DENSE_MIN_SINGLE:-}"      # optional 82-SM override from calibrate_sm120.py --only mx8dense
+INKLING_MX8DENSE_MIN_SPLIT_QR="${INKLING_MX8DENSE_MIN_SPLIT_QR:-}"  # optional hybrid 3-source cutoff
 INKLING_MX8DENSE_MIN_SPLIT="${INKLING_MX8DENSE_MIN_SPLIT:-}"        # optional full 3-source MXFP8 cutoff
 INKLING_MX8DENSE_MIN_OPROJ="${INKLING_MX8DENSE_MIN_OPROJ:-}"        # optional wo_ud MXFP8 cutoff
-DFLASH_CTX8="${DFLASH_CTX8:-0}"                    # ruled out on SM120 (b12x MXFP8 2.5x slower than BF16 on 1.8 TB/s GDDR7); keep 0
-DFLASH_AUX_GRAPH="${DFLASH_AUX_GRAPH:-0}"          # ruled out on SM120 (-8% c1 code, -16% c1 reasoning); keep 0
-DFLASH_FUSED_ACCEPT="${DFLASH_FUSED_ACCEPT:-0}"    # ruled out on SM120 for bs<=16 (Triton sparse-q 4.6-21x slower than dense); keep 0
-DFLASH_FUSED_MIN_BS="${DFLASH_FUSED_MIN_BS:-16}"   # smallest batch served if DFLASH_FUSED_ACCEPT=1
-INKLING_PADX="${INKLING_PADX:-0}"                  # opt-in ONLY for c9+ padded graphs (adds 192 MoE mask kernels/step at MAX_RUNNING_REQUESTS=4)
-INKLING_MOE2_MXFP8="${INKLING_MOE2_MXFP8:-12289-24576@2304x1152:tile_m=128,tile_n=128}"  # SM120-swept bit-exact +13.1% w2 @ T~2048; stock optimal elsewhere
-INKLING_MOEFUSE_W2_MODE="${INKLING_MOEFUSE_W2_MODE:-auto}"  # auto (swap64<=2048, noswap<=5120, swap128>5120) | noswap | swap64 | swap128
-INKLING_MOEFUSE_W13="${INKLING_MOEFUSE_W13:-0}"    # ruled out on SM120 (-10..-35% vs TMA w13 + fast_swiglu_quant_1152); keep 0
-INKLING_PICO12_WK="${INKLING_PICO12_WK:-16}"       # 16=verified fastest on 188 SMs (2.55ms vs wk8 2.75ms vs wk4 3.10ms)
-INKLING_PICO12_WO_MT="${INKLING_PICO12_WO_MT:-2}"  # 2=default (1 wave of 144 CTAs beats mt=1 at M=16 on 188 SMs), 1=force mt=1
-INKLING_PICO12_STACK1_KV_MT="${INKLING_PICO12_STACK1_KV_MT:-2}"  # 2=verified bit-identical win on SM120 (-2.0us @ M=8, -4.1us @ M=16)
-INKLING_PICO12_STACK1_FUSE="${INKLING_PICO12_STACK1_FUSE:-0}"    # ruled out on SM120 (35.4us vs 32.8us unfused kv_mt=2 at M=8); keep 0
-INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-}"                       # empty = SM120 narrow auto (qkvr M<=16: S=1, M=17..32: S=2; wo M=17..32: S=6; head: S=1)
-INKLING_WIDE_MIN_M_KIND="${INKLING_WIDE_MIN_M_KIND:-qkvr=1}"         # qkvr=1 routes M=1..32 qkvr through SM120 narrow-kBN kernel (wo_ud M<=16 stays on pico12)
-INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"               # default qkvr=96,wo=32,head=256 (keeping wo=32 beats fallback at c4)
-INKLING_WIDE_NARROW="${INKLING_WIDE_NARROW:-1}"                      # 1 = SM120 narrow-kBN + 2-kernel L2 split-K reduce (0 = stock wide128)
-INKLING_DFLASH_PCOPY_MIN_CTX="${INKLING_DFLASH_PCOPY_MIN_CTX:-8192}"  # minimum prompt tokens before prompt-copy drafts activate
-INKLING_DFLASH_HOT_N="${INKLING_DFLASH_HOT_N:-65536}"                 # hot-vocab rows for draft candidate head (32768..65536)
-DFCAP="${DFCAP:-}"                                 # opt-in verify cap policy (e.g. dfpolicy:/path/to/sm120.json or fixed:K)
-INKLING_NOEXP="${INKLING_NOEXP:-0}"                # opt-in (requires DFCAP): 1 = skip MoE expert reads on capped dead verify rows
-MM="${MM:-0}"                                      # opt-in (v2.9.8): 1 = multimodal image input on kv12s, 0 = text-only
+DFLASH_CTX8="${DFLASH_CTX8:-0}"                    # opt-in draft MXFP8 fc+kv_proj via SM120 w8gemv (PR #20, +42 MB, 1.5-1.8x faster on 896 GB/s; default 0 keeps BF16)
+DFLASH_AUX_GRAPH="${DFLASH_AUX_GRAPH:-0}"          # ruled out on SM120; keep 0
+DFLASH_FUSED_ACCEPT="${DFLASH_FUSED_ACCEPT:-0}"    # ruled out on SM120 for bs<=16; keep 0
+DFLASH_FUSED_MIN_BS="${DFLASH_FUSED_MIN_BS:-16}"
+INKLING_PADX="${INKLING_PADX:-0}"                  # opt-in ONLY for c9+ padded graphs
+INKLING_MOE2_MXFP8="${INKLING_MOE2_MXFP8:-12289-24576@2304x1152:tile_m=128,tile_n=128}"
+INKLING_MOEFUSE_W2_MODE="${INKLING_MOEFUSE_W2_MODE:-auto}"
+INKLING_MOEFUSE_W13="${INKLING_MOEFUSE_W13:-0}"
+INKLING_PICO12_WK="${INKLING_PICO12_WK:-8}"        # 8 (256 thr/CTA) for higher occupancy on 82 SMs; sweep 8 vs 16 via calibrate_sm120.py
+INKLING_PICO12_WO_MT="${INKLING_PICO12_WO_MT:-2}"  # 2 = 144 CTAs (0.88 resident waves @ 2 CTAs/SM on 82 SMs)
+INKLING_PICO12_STACK1_KV_MT="${INKLING_PICO12_STACK1_KV_MT:-2}"
+INKLING_PICO12_STACK1_FUSE="${INKLING_PICO12_STACK1_FUSE:-0}"
+INKLING_WIDE_SPLITK="${INKLING_WIDE_SPLITK:-}"                       # empty = 82-SM narrow auto (M<=16: S=1; M=17..32: wo/stacked qkvr S=2, plain qkvr S=1)
+INKLING_WIDE_MIN_M_KIND="${INKLING_WIDE_MIN_M_KIND:-qkvr=1}"
+INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-}"
+INKLING_WIDE_NARROW="${INKLING_WIDE_NARROW:-1}"
+INKLING_DFLASH_PCOPY_MIN_CTX="${INKLING_DFLASH_PCOPY_MIN_CTX:-8192}"
+INKLING_DFLASH_HOT_N="${INKLING_DFLASH_HOT_N:-65536}"
+DFCAP="${DFCAP:-}"
+INKLING_NOEXP="${INKLING_NOEXP:-0}"
+MM="${MM:-0}"
 MM_MAX_IMAGE_TOKENS="${MM_MAX_IMAGE_TOKENS:-16384}"
 MM_INFLIGHT_TOKENS="${MM_INFLIGHT_TOKENS:-16384}"
 # Optional profiling hooks (used by scripts/profile_nsys.sh; inert by default):
-PROFILE_DIR="${PROFILE_DIR:-}"                     # host directory bind-mounted to /profiles
-NSYS_CMD="${NSYS_CMD:-}"                           # e.g. "nsys profile ..." prepended to python3 -m sglang.launch_server
-NSYS_HOST_DIR="${NSYS_HOST_DIR:-}"                 # optional host Nsight Systems root bind-mounted read-only at same path
-DOCKER_PRIVILEGED="${DOCKER_PRIVILEGED:-0}"        # 1 = pass --privileged (needed only for hardware counters when RmProfilingAdminOnly=1)
+PROFILE_DIR="${PROFILE_DIR:-}"
+NSYS_CMD="${NSYS_CMD:-}"
+NSYS_HOST_DIR="${NSYS_HOST_DIR:-}"
+DOCKER_PRIVILEGED="${DOCKER_PRIVILEGED:-0}"
+
+# Resolve VRAM_MODE defaults (explicit user env vars always win):
+case "$VRAM_MODE" in
+  balanced)
+    : "${INKLING_PICO12:=dense,lmhead,stack1}"
+    : "${INKLING_CERT_HEAD:=1}"
+    : "${INKLING_CERT_WIDE:=1}"
+    : "${INKLING_SCODES:=1}"
+    : "${INKLING_MX8DENSE:=all}"
+    ;;
+  long_ctx)
+    : "${INKLING_PICO12:=lmhead}"
+    : "${INKLING_CERT_HEAD:=1}"
+    : "${INKLING_CERT_WIDE:=1}"
+    : "${INKLING_SCODES:=1}"
+    : "${INKLING_MX8DENSE:=0}"
+    ;;
+  max_ctx)
+    : "${INKLING_PICO12:=0}"
+    : "${INKLING_CERT_HEAD:=0}"
+    : "${INKLING_CERT_WIDE:=0}"
+    : "${INKLING_SCODES:=0}"
+    : "${INKLING_MX8DENSE:=0}"
+    ;;
+  *)
+    echo "Unknown VRAM_MODE='$VRAM_MODE' (expected: balanced | long_ctx | max_ctx)" >&2
+    exit 1
+    ;;
+esac
 
 DFLASH2_SHA256="14223ae2f3aa1d661da67cf0143ec33070d952a6e28a119e6cec64fcc0bebe50 sglang_inkling_dflash2.py
 d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa config.json
@@ -97,6 +138,12 @@ mkdir -p "$CACHE_DIR"
 EXTRA=()
 [[ -n "$MAX_TOTAL_TOKENS" ]] && EXTRA+=(--max-total-tokens "$MAX_TOTAL_TOKENS")
 [[ -n "$CONTEXT_LENGTH" ]] && EXTRA+=(--context-length "$CONTEXT_LENGTH")
+if [[ "$PREFILL_CUDA_GRAPHS" == "1" ]]; then
+  # shellcheck disable=SC2206
+  EXTRA+=(--cuda-graph-bs-prefill $PREFILL_GRAPH_BS)
+else
+  EXTRA+=(--cuda-graph-backend-prefill disabled)
+fi
 MM_ENV=()
 if [[ "$MM" == "1" ]]; then
   MM_ENV=(-e INKLING_MM_MAX_IMAGE_TOKENS="$MM_MAX_IMAGE_TOKENS" -e INKLING_MM_INFLIGHT_TOKENS="$MM_INFLIGHT_TOKENS")
@@ -144,7 +191,7 @@ fi
 docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   --gpus "$GPU_DEVICE" \
   --ipc=host \
-  --shm-size 32g \
+  --shm-size 16g \
   -p "${HOST}:${PORT}:30000" \
   -v "${MODEL_DIR}:/model:ro" \
   -v "${DFLASH2_DIR}:/draft:ro" \
@@ -165,8 +212,8 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_KV12S_CUDA="$KV12S_CUDA" \
   -e INKLING_KV12S_SPLIT_MULT="$KV12S_SPLIT_MULT" \
   -e INKLING_KV12S_BLOCK_N="$KV12S_BLOCK_N" \
-  -e INKLING_KV12S_OVERFLOW_HEADS=2048 \
-  -e INKLING_KV12S_FALLBACK_PAGES=64 \
+  -e INKLING_KV12S_OVERFLOW_HEADS="$KV12S_OVERFLOW_HEADS" \
+  -e INKLING_KV12S_FALLBACK_PAGES="$KV12S_FALLBACK_PAGES" \
   -e INKLING_KV12S_PREFILL_SCRATCH_MIN_TOKENS=128 \
   -e INKLING_KV12S_BF16_SCRATCH="$KV12S_BF16_SCRATCH" \
   -e INKLING_VATTN=1 \
@@ -182,7 +229,7 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_ATTN_MXFP8_MIN_Q="$INKLING_ATTN_MXFP8_MIN_Q" \
   -e INKLING_PREFILL=qkvr_split,bias_layout,quant_once,partial_bf16 \
   -e INKLING_PREFILL_QKVR_OUT=strided \
-  -e INKLING_MX8DENSE="${INKLING_MX8DENSE:-all}" \
+  -e INKLING_MX8DENSE="$INKLING_MX8DENSE" \
   -e INKLING_MOEFUSE="${INKLING_MOEFUSE:-all}" \
   -e INKLING_MOEFUSE_COMBINE_MIN_TOKENS="$INKLING_MOEFUSE_COMBINE_MIN_TOKENS" \
   -e INKLING_MOEFUSE_W2_MODE="$INKLING_MOEFUSE_W2_MODE" \
@@ -192,19 +239,19 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_PFUSE_LOOP_NORM="${INKLING_PFUSE_LOOP_NORM:-fused}" \
   -e INKLING_PFUSE_STAGES1=2 \
   -e INKLING_PROLOGUE=1 \
-  -e INKLING_PICO12=dense,lmhead,stack1 \
+  -e INKLING_PICO12="$INKLING_PICO12" \
   -e INKLING_PICO12_WK="$INKLING_PICO12_WK" \
   -e INKLING_PICO12_WO_MT="$INKLING_PICO12_WO_MT" \
   -e INKLING_PICO12_STACK1_KV_MT="$INKLING_PICO12_STACK1_KV_MT" \
   -e INKLING_PICO12_STACK1_FUSE="$INKLING_PICO12_STACK1_FUSE" \
   -e INKLING_WIDE=dense,lmhead \
   -e INKLING_WIDE_SCOPE=verify \
-  -e INKLING_CERT_HEAD=1 \
-  -e INKLING_CERT_WIDE=1 \
+  -e INKLING_CERT_HEAD="$INKLING_CERT_HEAD" \
+  -e INKLING_CERT_WIDE="$INKLING_CERT_WIDE" \
   -e INKLING_MOE2=tiles \
   -e INKLING_MOE2_NVFP4="16-128@2304:swap_ab=1,tile_n=32,tile_k=256;769-1280@2304:swap_ab=1,tile_n=64,tile_k=256;1281-3072@2304:swap_ab=0,tile_n=128,tile_k=256;769-1792@1152:swap_ab=1,tile_n=64,tile_k=128;1793-3072@1152:swap_ab=1,tile_n=128,tile_k=128" \
   -e INKLING_MOE2_MXFP8="$INKLING_MOE2_MXFP8" \
-  -e INKLING_SCODES=1 \
+  -e INKLING_SCODES="$INKLING_SCODES" \
   -e INKLING_SCODES_MAX_TOKENS=768 \
   -e INKLING_DFLASH_BYTES=mx8,mx8w,hot8 \
   -e INKLING_DFLASH_HOT_N="$INKLING_DFLASH_HOT_N" \
@@ -218,9 +265,9 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
   -e INKLING_DFLASH_PCOPY_MIN_CTX="$INKLING_DFLASH_PCOPY_MIN_CTX" \
   -e INKLING_PROMPT_TOUCH=1 \
   -e INKLING_RSFIX=1 \
-  "${OPT_ENV[@]}" \
-  "${MM_ENV[@]}" \
-  "${PROF_ARGS[@]}" \
+  ${OPT_ENV[@]+"${OPT_ENV[@]}"} \
+  ${MM_ENV[@]+"${MM_ENV[@]}"} \
+  ${PROF_ARGS[@]+"${PROF_ARGS[@]}"} \
   --entrypoint bash \
   "$IMAGE" \
   -c '(cd /draft && printf "%s\n" "$DFLASH2_SHA256" | sed "s/ /  /" | sha256sum -c --quiet -) || { echo "DFlash2 drafter sha256 mismatch" >&2; exit 1; }
@@ -249,12 +296,11 @@ docker run -d --name "$NAME" --restart "$RESTART_POLICY" \
     --max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE" \
     --chunked-prefill-size "$MAX_PREFILL_TOKENS" \
     --max-prefill-tokens "$MAX_PREFILL_TOKENS" \
-    --cuda-graph-bs-prefill $PREFILL_GRAPH_BS \
     --enable-metrics \
     --enable-cache-report \
-    "${EXTRA[@]}" \
+    ${EXTRA[@]+"${EXTRA[@]}"} \
     --host 0.0.0.0 \
     --port 30000 \
     "$@"
 
-echo "Started $NAME on http://${HOST}:${PORT} (first boot builds SM 120 CUDA extensions into ${CACHE_DIR}; subsequent boots reuse cache)."
+echo "Started $NAME on http://${HOST}:${PORT} (VRAM_MODE=${VRAM_MODE}; first boot builds SM 120 CUDA extensions into ${CACHE_DIR}; subsequent boots reuse cache)."

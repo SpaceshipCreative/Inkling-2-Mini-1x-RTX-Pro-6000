@@ -19,6 +19,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <tuple>
@@ -829,10 +830,6 @@ torch::Tensor mix3_norm_prefill_cuda(
   auto y = torch::empty({3, tokens, kD}, wn.options());
   if (tokens == 0) return y;
 
-  constexpr int kMaxChunk = 1984;  // 31 * 64 rows -> 54.85 MiB FP32 scratch (< 128 MiB L2), exact divisor of 7936!
-  TORCH_CHECK(tmp_fp32.numel() >= (int64_t)3 * std::min(tokens, kMaxChunk) * kD,
-              "mix3_norm_prefill_cuda: tmp_fp32 scratch too small");
-
   constexpr size_t smem = 3 * 64 * 72 * 2 + 64 * (32 + 4 + 8 + 4) * 4 + 6 * 64 * 72 * 2;
   static bool attr_set[16] = {false};
   const int dev_idx = sources[0].device().index();
@@ -843,11 +840,27 @@ torch::Tensor mix3_norm_prefill_cuda(
   }
 
   static int sm_count_cache[16] = {0};
+  static int l2_bytes_cache[16] = {0};
   int sms = (dev_idx >= 0 && dev_idx < 16) ? sm_count_cache[dev_idx] : 0;
+  int l2_bytes = (dev_idx >= 0 && dev_idx < 16) ? l2_bytes_cache[dev_idx] : 0;
   if (sms <= 0) {
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev_idx));
-    if (dev_idx >= 0 && dev_idx < 16) sm_count_cache[dev_idx] = sms;
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev_idx));
+    if (dev_idx >= 0 && dev_idx < 16) {
+      sm_count_cache[dev_idx] = sms;
+      l2_bytes_cache[dev_idx] = l2_bytes;
+    }
   }
+
+  // Size FP32 chunk scratch to stay <= ~45% of L2 AND fit 1 clean SM wave (d_blks=6 * r_tiles <= sms):
+  //   - RTX PRO 6000 (188 SMs, 128 MiB L2): 31 * 64 = 1984 rows (54.85 MiB, 186 CTAs = 0.99 waves)
+  //   - RTX PRO 4500 ( 82 SMs,  64 MiB L2): 13 * 64 =  832 rows (23.00 MiB,  78 CTAs = 0.95 waves)
+  const int64_t bytes_per_64rows = static_cast<int64_t>(3) * 64 * kD * sizeof(float);
+  const int l2_tiles = (l2_bytes > 0) ? static_cast<int>((static_cast<int64_t>(l2_bytes) * 45 / 100) / bytes_per_64rows) : 31;
+  const int wave_tiles = std::max(4, sms / 6);
+  const int max_chunk = std::max(4, std::min(31, std::min(l2_tiles, wave_tiles))) * 64;
+  TORCH_CHECK(tmp_fp32.numel() >= (int64_t)3 * std::min(tokens, max_chunk) * kD,
+              "mix3_norm_prefill_cuda: tmp_fp32 scratch too small");
 
   Mix3ChunkParams p{};
   p.s0 = reinterpret_cast<const __nv_bfloat16*>(sources[0].data_ptr());
@@ -875,8 +888,8 @@ torch::Tensor mix3_norm_prefill_cuda(
   const __nv_bfloat16* wn_ptr = reinterpret_cast<const __nv_bfloat16*>(wn.data_ptr());
   __nv_bfloat16* y_ptr = reinterpret_cast<__nv_bfloat16*>(y.data_ptr());
 
-  for (int t0 = 0; t0 < tokens; t0 += kMaxChunk) {
-    const int cr = (tokens - t0) < kMaxChunk ? (tokens - t0) : kMaxChunk;
+  for (int t0 = 0; t0 < tokens; t0 += max_chunk) {
+    const int cr = (tokens - t0) < max_chunk ? (tokens - t0) : max_chunk;
     const int r_tiles = (cr + 63) / 64;
     // Choose tiles_per_cta from {6, 4, 3, 2, 1} (d_blks = 36 / tpc) to fill 1 full SM wave without tail waves.
     int tpc = 6;

@@ -355,8 +355,17 @@ void fwd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
     } else if (packed) launch_global<true, true>(p, blocks, warps, w8_from_keys, grid8, stream);
     else launch_global<false, true>(p, blocks, warps, w8_from_keys, grid8, stream);
   } else if (window_left >= 0) {
-    // SM120 / 188-SM mode (w8_from_keys == 1): 8-warp single-barrier double-buffered SWA beats 4-warp above T=4096.
-    const bool use_swa_w8 = (warps == 4 && w8_from_keys == 1 && p.total_q > 4096);
+    // SM120 mode (w8_from_keys == 1): 8-warp single-barrier double-buffered SWA beats 4-warp once grid8 fills
+    // enough SM waves (> 4096 on 188-SM RTX PRO 6000; > 2048 on 82-SM RTX PRO 4500 where T=4096/5248 = 9.4/12 waves).
+    static int swa_sms_cache[16] = {0};
+    const int dev_idx = q.device().index();
+    int sms = (dev_idx >= 0 && dev_idx < 16) ? swa_sms_cache[dev_idx] : 0;
+    if (sms <= 0) {
+      C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev_idx));
+      if (dev_idx >= 0 && dev_idx < 16) swa_sms_cache[dev_idx] = sms;
+    }
+    const int swa_w8_min_q = (sms >= 128) ? 4096 : 2048;
+    const bool use_swa_w8 = (warps == 4 && w8_from_keys == 1 && p.total_q > swa_w8_min_q);
     const dim3 swa_blocks = use_swa_w8 ? dim3(static_cast<unsigned>(grid8)) : blocks;
     const int64_t swa_warps = use_swa_w8 ? 8 : warps;
     if (gated) {

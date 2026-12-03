@@ -64,12 +64,13 @@ def _cuda_kernel_meta(ext, device, total_rows, inkernel_bias, pdl):
 
 def _select_config(batch, heads_k, qlen, span, sms, *, use_cuda=False):
     if _SPLIT_MULT == 2 and _BLOCK_N_OVERRIDE == 0 and _MAX_SPLITS == 64:
-        if use_cuda and sms >= 128:
-            # SM120 CUDA kernel runs at 3-4 CTAs/SM (564-752 CTAs/wave on 188 SMs) with block_n=32.
-            # Targeting 512 CTAs (<= 3 * sms) fills a single wave across B=1,2,4,8 (sp=64,32,16,8)
-            # while preserving stock_config's next_power_of_2(splits) for combine_gate_sink.
+        if use_cuda and sms >= 64:
+            # SM120 CUDA kernel runs at 3-4 CTAs/SM with block_n=32:
+            #   - 160+ SMs (RTX PRO 6000, 188 SMs): 512 CTAs -> sp=64,32,16,8 across B=1,2,4,8
+            #   - 80-159 SMs (RTX PRO 4500, 82 SMs): 256 CTAs -> sp=32,16,8,4 across B=1,2,4,8
+            # Exact power-of-2 splits preserve combine_gate_sink's warp-reduction efficiency.
             bh = max(1, batch * heads_k)
-            target_ctas = min(3 * sms, 512)
+            target_ctas = 512 if sms >= 160 else (256 if sms >= 80 else min(3 * sms, 512))
             max_splits = max(1, min(target_ctas // bh, _MAX_SPLITS))
             splits = max(1, min(triton.cdiv(span, 32), max_splits))
             return splits, 32
