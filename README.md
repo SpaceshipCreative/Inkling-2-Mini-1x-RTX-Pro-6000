@@ -1,8 +1,8 @@
 # Inkling-2-Mini on 1x NVIDIA RTX PRO 6000 Blackwell (`sm_120`)
 
-An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) adapted and kernel-tuned for a single **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 188 SMs, 128 MiB L2, 96 GiB GDDR7 ECC, x86_64) — combining the **DFlash2** block-diffusion drafter, **MXFP8 global + SWA KV cache maximization** (`kv8m` + `SWA_KV_FP8=1` + bit-exact `DROP_DUP_WEIGHTS=1` + deterministic `INKLING_MOEFUSE=swiglu`, with opt-in pinned DDR5 HiCache and classic lossless `KV_CACHE_MODE=bf16` SM120 v4 option), **188-SM wave-aligned prefill CUDA graphs**, and SM 120-native MXFP8/NVFP4 runtime overlays.
+An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) adapted and kernel-tuned for a single **NVIDIA RTX PRO 6000 Blackwell** (`sm_120`, 188 SMs, 128 MiB L2, 96 GiB GDDR7 ECC, x86_64) — combining the **DFlash2** block-diffusion drafter, **lossless BF16 KV cache** as the default (`KV_CACHE_MODE=bf16`: bit-exact 12-bit packed `kv12s` global KV + BF16 SWA KV + deterministic `INKLING_MOEFUSE=swiglu`, with opt-in `KV_CACHE_MODE=mxfp8` and pinned DDR5 HiCache), **188-SM wave-aligned prefill CUDA graphs**, and SM 120-native MXFP8/NVFP4 runtime overlays.
 
-> **Other GPUs:** Looking for the 32 GiB / 82-SM **RTX PRO 4500 Blackwell** adaptation (also with 8-bit MXFP8 KV default)? See branch [`rtx-pro-4500`](https://github.com/SpaceshipCreative/Inkling-2-Mini-1x-RTX-Pro-6000/tree/rtx-pro-4500).
+> **Other GPUs:** Looking for the 32 GiB / 82-SM **RTX PRO 4500 Blackwell** adaptation (where `KV_CACHE_MODE=mxfp8` is the default to fit 256K context in 32 GiB)? See branch [`rtx-pro-4500`](https://github.com/SpaceshipCreative/Inkling-2-Mini-1x-RTX-Pro-6000/tree/rtx-pro-4500).
 >
 > **Upstream attribution:** Adapted from [`knapcio/Inkling-2-Mini-1x-DGX-Spark`](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark) (v2.9.8, commit `426bc928`, MIT License, Copyright (c) 2026 Zbigniew Majewski). Uses the [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) drafter (Apache-2.0) and `pico`'s BF16x weight coding (MIT, Andy Shu).
 
@@ -10,38 +10,43 @@ An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://hugging
 
 ## Verified Results on RTX PRO 6000 Blackwell Max-Q (96 GiB)
 
-Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, driver `620.73.04`, x86_64) running the default `KV_CACHE_MODE=mxfp8` recipe (`kv8m` global KV, `SWA_KV_FP8=1`, `DROP_DUP_WEIGHTS=1`, `INKLING_MOEFUSE=swiglu`, `HICACHE_SIZE=0`, `MEM_FRACTION=0.76` shared GPU, 300 W cap) vs the original unmodified stock DSpark serving baseline (`1eb24da`, pinned SGLang image, zero overlays, 280 W cap) with [`bench/ab_compare.py`](bench/ab_compare.py):
+Matched 3-way apples-to-apples benchmark run live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, driver `620.73.04`, 300 W cap, x86_64) — all three configurations running **BF16 KV cache** on the exact same pinned SGLang image (`efac853b4681`) at `MEM_FRACTION=0.76` (shared GPU) with [`bench/ab_compare.py`](bench/ab_compare.py):
+1. **Baseline SGLang DSpark**: Unmodified official SGLang cookbook recipe (`DSPARK`, `--max-running-requests 4`, 4× `SGLANG_OPT_*` flags, zero overlays).
+2. **SM120 Kernels + DSpark**: Exact same DSpark drafter with our custom SM 120 overlays, lossless `kv12s` BF16 KV, 188-SM prefill graphs, and `--max-running-requests 8`.
+3. **Full Repo (SM120 + DFlash2, Default)**: Default `./scripts/launch.sh` (`KV_CACHE_MODE=bf16`, DFlash2 drafter, `INKLING_MOEFUSE=swiglu`, `--max-running-requests 8`).
 
-### Serving & Multi-Agent Throughput / TTFT vs Stock Baseline
+### Serving & Multi-Agent Throughput / TTFT (All BF16 KV)
 
-| Workload | Stock Baseline (Original DSpark) | `KV_CACHE_MODE=mxfp8` *(Default)* | TTFT | Improvement vs Stock |
-|---|---:|---:|---:|---:|
-| **Global KV Capacity** | `524,288 tok` | **`1,930,496 tok`** (`~2.5M+` @ `0.86`; `3.03M` w/ `HICACHE=24`) | — | **3.68×** (**5.77×** w/ `HICACHE=24`) |
-| **Target SWA KV** | `52,352 tok` (`8.00 GiB`) | **`96,512 tok`** (`7.60 GiB` MXFP8) | — | **1.84×** |
-| **Draft KV Pool** | `2.40 GiB` | **`0.40 GiB`** (`20,864` tok ring @ `c8`) | — | **-2.00 GiB (-83.3%)** |
-| **c1 Open-Ended Prose (`T=0.7`, 512 tok)** | — | **`246.8 tok/s`** (`274.7` peak) | **`40.4 ms`** | — |
-| **c1 Code (`T=0`, 256 tok)** | `236.9 tok/s` (`263.1` peak, `43 ms`) | **`371.1 tok/s`** (`433.7` peak) | **`39.5 ms`** | **+56.6% (1.57×; 1.65× peak)** |
-| **c1 Reasoning (`T=0.8`, 256 tok)** | `318.0 tok/s` (`324.0` peak, `52 ms`) | **`544.0 tok/s`** (`584.3` peak) | **`40.4 ms`** | **+71.1% (1.71×; 1.80× peak)** |
-| **c1 Sustained Prose (`T=0.7`, 1024 tok)** | — | **`256.0 tok/s`** | **`41.4 ms`** | — |
-| **c1 Sustained Code (`T=0`, 1024 tok)** | — | **`366.6 tok/s`** | **`42.0 ms`** | — |
-| **c1 ~10K Cold Prefill** | `14,111 tok/s` (`0.718 s`) | **`25,160 tok/s`** | **`0.403 s`** | **+78.3% (1.78×, -315 ms)** |
-| **c1 Decode After 10K** | `249.8 tok/s` | **`331.2 tok/s`** (`345.5` peak) | — | **+32.6% (1.33×)** |
-| **c4 Concurrent (`T=0`, 4×256)** | `556.9 agg tok/s` (`1.839 s`) | **`751.2 agg tok/s`** (`225.3` per-req) | **`76.6 ms`** | **+34.9% (1.35×, -476 ms)** |
-| **c8 Concurrent (`T=0`, 8×256)** | — | **`1,045.4 agg tok/s`** (`143.6` per-req) | **`109.5 ms`** | — |
-| **Warm `31.8K` Prefix Multi-Turn (`c1`, `31,744` cached)** | — | **`553.2 tok/s`** (`581.6` peak) | **`94.6 ms`** (`60.4 ms` best) | **14.4–22.6× TTFT** vs `1.364 s` cold |
-| **Warm `31.8K` Prefix Concurrent (`c4`, `31,744` cached)** | — | **`744.6 agg tok/s`** (`322.3` per-req) | **`216.4 ms`** | — |
-| **`16.0K` Code Edit (`T=0`, 512 tok)** | — | **`24,416 tok/s`** prefill / **`424.6 tok/s`** dec | **`0.656 s`** | — |
+| Workload | Baseline SGLang (DSpark) | SM120 Kernels (DSpark) | Full Repo (DFlash2, Default) | TTFT *(Full)* | Improvement vs Baseline |
+|---|---:|---:|---:|---:|---:|
+| **Global KV Capacity (`0.76`)** | `686,464 tok` | `984,832 tok` (`+43.5%`) | **`1,048,576 tok`** | — | **1.53× (+52.8%)** |
+| **Target SWA KV (BF16)** | `68,608 tok` (`10.48 GiB`) | `49,152 tok` (`7.52 GiB`) | **`52,352 tok`** (`8.00 GiB`) | — | `-2.48 GiB` |
+| **Draft KV Pool** | `3.14 GiB` | `4.13 GiB` (`985K` mirror) | **`0.40 GiB`** (`20,864` ring @ `c8`) | — | **-2.74 GiB (-87.3%)** |
+| **c1 Open-Ended Prose (`T=0.7`, 512t)** | `174.3 tok/s` (`42.9 ms`) | `187.5 tok/s` (`+7.6%`, `39.8 ms`) | **`280.9 tok/s`** (`285.7` peak) | **`39.5 ms`** | **+61.2% (1.61×)** |
+| **c1 Code (`T=0`, 256t)** | `225.5 tok/s` (`43.1 ms`) | `251.1 tok/s` (`+11.4%`, `39.4 ms`) | **`332.6 tok/s`** (`371.4` peak) | **`39.5 ms`** | **+47.5% (1.48×)** |
+| **c1 Reasoning (`T=0.8`, 256t)** | `295.8 tok/s` (`45.5 ms`) | `343.1 tok/s` (`+16.0%`, `40.9 ms`) | **`520.7 tok/s`** (`607.7` peak) | **`41.0 ms`** | **+76.0% (1.76×)** |
+| **c1 Sustained Prose (`T=0.7`, 1024t)** | `163.6 tok/s` (`43.7 ms`) | `194.4 tok/s` (`+18.8%`, `41.7 ms`) | **`275.5 tok/s`** | **`40.2 ms`** | **+68.4% (1.68×)** |
+| **c1 Sustained Code (`T=0`, 1024t)** | `257.5 tok/s` (`52.0 ms`) | `279.4 tok/s` (`+8.5%`, `41.6 ms`) | **`358.3 tok/s`** | **`41.4 ms`** | **+39.1% (1.39×)** |
+| **c1 ~10K Cold Prefill** | `14,885 tok/s` (`0.681 s`) | `25,606 tok/s` (`+72.0%`, `0.396 s`) | **`25,647 tok/s`** | **`0.395 s`** | **+72.3% (1.72×, -286 ms)** |
+| **c1 Decode After 10K** | `257.9 tok/s` | `327.5 tok/s` (`+27.0%`) | **`344.1 tok/s`** (`439.5` peak) | — | **+33.4% (1.33×)** |
+| **c4 Concurrent (`T=0`, 4×256)** | `572.8 agg tok/s` (`74.8 ms`) | `585.0 agg tok/s` (`+2.1%`, `69.9 ms`) | **`774.6 agg tok/s`** (`222.5` per-req) | **`73.5 ms`** | **+35.2% (1.35×)** |
+| **c8 Concurrent (`T=0`, 8×256)** | `547.6 agg tok/s` (`937.9 ms`\* ) | `903.0 agg tok/s` (`+64.9%`, `100.1 ms`) | **`1,085.5 agg tok/s`** (`157.6` per-req) | **`95.6 ms`** | **+98.2% (1.98×, 9.8× TTFT)** |
+| **Warm `31.8K` Prefix (`c1`, `31,744` hit)** | `431.2 tok/s` (`62.6 ms`, `2.33 s` cold) | **`483.1 tok/s`** (`+12.0%`, `1.37 s` cold) | **`447.0 tok/s`** (`592.9` peak, `1.36 s` cold) | **`111.9 ms`** (`59.9 ms` best) | **+3.7% dec / 1.71× cold prime** |
+| **Warm `31.8K` Prefix (`c4`, `31,744` hit)** | `689.0 agg tok/s` (`148.4 ms`) | **`747.8 agg tok/s`** (`+8.5%`, `173.2 ms`) | `685.7 agg tok/s` (`269.5` per-req) | `168.6 ms` | **+8.5% (SM120 DSpark) / parity** |
+| **`16.0K` Code Edit (`T=0`, 512t)** | `14,385 pf` / `337.9 dec` (`1.114 s`) | `24,906 pf` / `387.4 dec` (`0.643 s`) | **`24,850 pf` / `412.4 dec`** | **`0.645 s`** | **+72.8% pf / +22.0% dec** |
 
-### Long-Context Cold Prefill & Decode vs Stock Baseline
+*\*Baseline SGLang DSpark pins `--max-running-requests 4` per the official cookbook (`VERIFY_REL_BIAS_MAX_TOKENS=32`), queuing requests 5–8 behind 1–4. Our `INKLING_VATTN=1` + `KV12S_INKERNEL_BIAS=1` overlays unlock full 8-way concurrent verification for both DSpark (`903.0 tok/s`) and DFlash2 (`1,085.5 tok/s`).*
 
-| Prompt | Stock Baseline (`1eb24da`) | `KV_CACHE_MODE=mxfp8` *(Default)* | Decode Throughput | Prefill Improvement vs Stock |
+### Long-Context Cold Prefill & Decode (All BF16 KV)
+
+| Prompt | Baseline SGLang (DSpark) | SM120 Kernels (DSpark) | Full Repo (DFlash2, Default) | Prefill Improvement vs Baseline |
 |---:|---:|---:|---:|---:|
-| **14.7K** | `1.041 s` (`14,084 tok/s`) | **`0.575 s` (`25,495 tok/s`)** | **`360.6 tok/s`** | **1.81× (+81.0%, -0.47 s)** |
-| **29.3K** | `2.201 s` (`13,294 tok/s`) | **`1.175 s` (`24,894 tok/s`)** | **`427.6 tok/s`** | **1.87× (+87.3%, -1.03 s)** |
-| **58.5K** | `4.921 s` (`11,880 tok/s`) | **`2.600 s` (`22,482 tok/s`)** | **`360.9 tok/s`** | **1.89× (+89.2%, -2.32 s)** |
-| **116.9K** | `12.121 s` (`9,641 tok/s`) | **`6.278 s` (`18,615 tok/s`)** | **`313.2 tok/s`** | **1.93× (+93.1%, -5.84 s)** |
-| **239.5K** | `35.985 s` (`6,656 tok/s`) | **`17.677 s` (`13,549 tok/s`)** | **`278.8 tok/s`** | **2.04× (+103.6%, -18.31 s)** |
-| **238K Needle (`ALPHA-9103-9472` — PASS)** | — | **`17.533 s` (`13,577 tok/s`)** | **`302.3 tok/s`** | **Verbatim recall PASS** |
+| **14.7K** | `0.998 s` (`14,693`) / `408.9` dec | `0.569 s` (`25,776`) / `488.8` dec | **`0.566 s` (`25,912`)** / `372.0` dec | **1.76× (+76.4%, -0.43 s)** |
+| **29.3K** | `2.114 s` (`13,838`) / `397.4` dec | `1.171 s` (`24,980`) / `471.6` dec | **`1.155 s` (`25,340`)** / `366.5` dec | **1.83× (+83.1%, -0.96 s)** |
+| **58.5K** | `4.738 s` (`12,339`) / `410.7` dec | `2.590 s` (`22,575`) / `407.8` dec | **`2.562 s` (`22,815`)** / `346.9` dec | **1.85× (+84.9%, -2.18 s)** |
+| **116.9K** | `11.661 s` (`10,022`) / `341.5` dec | `6.265 s` (`18,651`) / `344.3` dec | **`6.214 s` (`18,805`)** / `279.3` dec | **1.88× (+87.6%, -5.45 s)** |
+| **239.5K** | `34.355 s` (`6,971`) / `199.1` dec | `17.659 s` (`13,563`) / **`306.3`** dec | **`17.566 s` (`13,634`)** / `261.6` dec | **1.96× (+95.6%, -16.79 s)** |
+| **238K Needle (`PASS`)** | `34.128 s` (`6,975`) / `166.8` dec | `17.479 s` (`13,618`) / `175.6` dec | **`17.397 s` (`13,682`)** / **`248.7`** dec | **1.96× pf / +49.1% dec (PASS)** |
 
 ### KV Cache Quality & Ablation vs Pure BF16 Reference (`bench/kv_quality_bench.py`)
 
@@ -50,8 +55,8 @@ Measured live on RTX PRO 6000 (`MEM_FRACTION=0.76` shared GPU) against a **Pure 
 | Configuration | Global KV (GPU / +DDR5) | SWA KV (GPU / +DDR5) | Tail PPL 4K (vs BF16) | Tail PPL 16K (vs BF16) | Tail PPL 64K (vs BF16) | NIAH (16K–238K) | 64K Reasoning | 32K Multi-Turn |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Pure BF16 Reference** | *baseline* | *baseline* | `1.2195` (`0.00%`) | `1.3691` (`0.00%`) | `1.2986` (`0.00%`) | **8/8** | **2/2** | **3/3** |
-| **`KV_CACHE_MODE=bf16` (SM120 v4)** | `1,048,576` (`1.00×`) | `52,352` (`1.00×`) | `1.2244` (`+0.39%`) | `1.3731` (`+0.29%`) | `1.2948` (`-0.30%`) | 7/8\* | 1/2\* | **3/3** |
-| **`KV_CACHE_MODE=mxfp8` *(Final Default, `swiglu`)*** | **`1,930,496` (`1.84×`)** | **`96,512` (`1.84×`)** | **`1.2210` (`+0.12%`)** | **`1.3552` (`-1.02%`)** | **`1.2940` (`-0.36%`)** | 7/8\* | **2/2** | **3/3** |
+| **`KV_CACHE_MODE=bf16` *(Default)* / `v4`** | `1,048,576` (`1.00×`) | `52,352` (`1.00×`) | `1.2244` (`+0.39%`) | `1.3731` (`+0.29%`) | `1.2948` (`-0.30%`) | 7/8\* | 1/2\* | **3/3** |
+| **`KV_CACHE_MODE=mxfp8` *(Opt-In, `swiglu`)*** | **`1,930,496` (`1.84×`)** | **`96,512` (`1.84×`)** | **`1.2210` (`+0.12%`)** | **`1.3552` (`-1.02%`)** | **`1.2940` (`-0.36%`)** | 7/8\* | **2/2** | **3/3** |
 | **`KV_CACHE_MODE=kv8k4v` (K=FP8, V=INT4)** | `1,715,712` (`1.64×` global-only) | `85,760` | `1.2177` (`-0.15%`) | `1.3597` (`-0.69%`) | `1.3028` (`+0.32%`) | 7/8\* | 1/2\* | **3/3** |
 | **`mxfp8` + `HICACHE_SIZE=24` (Opt-In DDR5)** | **`3,026,816` (`2.89×`)** | **`151,424` (`2.89×`)** | `1.2135` (`-0.50%`) | `1.3569` (`-0.89%`) | `1.2935` (`-0.40%`) | 7/8\* | 1/2\* | **3/3** |
 
@@ -148,14 +153,14 @@ MODEL_DIR=/opt/models/Inkling-2-Mini DFLASH2_DIR=/opt/models/Inkling-2-Mini-DFla
 ```bash
 chmod +x scripts/launch.sh
 
-# Default: MXFP8 KV cache option (kv8m + MXFP8 SWA + DROP_DUP_WEIGHTS=1, ~1.93M–2.5M global KV)
+# Default: lossless BF16 KV cache (kv12s + BF16 SWA + deterministic INKLING_MOEFUSE=swiglu, 1.04M global KV)
 ./scripts/launch.sh
 
-# Classic SM120 v4 lossless BF16 KV cache option (kv12s + BF16 SWA, 1.04M global KV)
-KV_CACHE_MODE=bf16 ./scripts/launch.sh
+# Opt-in: MXFP8 KV cache maximization (kv8m + MXFP8 SWA + DROP_DUP_WEIGHTS=1, ~1.93M–2.5M global KV)
+KV_CACHE_MODE=mxfp8 ./scripts/launch.sh
 
-# Optional: enable pinned Host-DDR5 HiCache offload (+1.10M extra global KV + 55K SWA)
-HICACHE_SIZE=24 ./scripts/launch.sh
+# Optional: enable pinned Host-DDR5 HiCache offload with mxfp8 (+1.10M extra global KV + 55K SWA)
+KV_CACHE_MODE=mxfp8 HICACHE_SIZE=24 ./scripts/launch.sh
 ```
 
 First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `inkling_scodes`, `inkling_pico12`, `inkling_wide`, `inkling_cert`, and `w8gemv` compile for `sm_120a`/`sm_120f` into `CACHE_DIR` (`~/.cache/inkling2-mini` by default). Every subsequent restart reuses the cached `.so` files in <1 s.
@@ -164,16 +169,16 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 
 | Env Var | Default | Notes |
 |---|---:|---|
-| `KV_CACHE_MODE` | `mxfp8` | KV preset: `mxfp8` (`kv8m` + `SWA_KV_FP8=1` + `DROP_DUP_WEIGHTS=1`, uncapped — **1.84×** GPU KV), `bf16` (exact **SM120 v4** lossless `kv12s` + BF16 SWA, `1,048,576` cap), or `kv8k4v` (opt-in K=MXFP8 / V=INT4 max capacity) |
-| `DROP_DUP_WEIGHTS` | `1` (`mxfp8`) / `0` (`bf16`) | Bit-exact removal of duplicate raw BF16 (`qkvr`/`wo_ud`/`lm_head`) & raw `scodes` scales (**+3.29 GiB** VRAM reclaimed) |
-| `SWA_KV_FP8` | `1` (`mxfp8`) / `0` (`bf16`) | Page-major per-32 UE8M0 MXFP8 target SWA KV (`84,480 B/tok` vs `163,840 B/tok` BF16 = **1.94×** smaller) |
+| `KV_CACHE_MODE` | `bf16` | KV preset: `bf16` (default — lossless `kv12s` global + BF16 SWA + deterministic `INKLING_MOEFUSE=swiglu`, `1,048,576` cap), `v4` (classic SM120 v4 with `INKLING_MOEFUSE=all`), `mxfp8` (opt-in `kv8m` + `SWA_KV_FP8=1` + `DROP_DUP_WEIGHTS=1`, uncapped — **1.84×** GPU KV; default on `rtx-pro-4500`), or `kv8k4v` (opt-in K=MXFP8 / V=INT4 max capacity) |
+| `DROP_DUP_WEIGHTS` | `0` (`bf16`) / `1` (`mxfp8`) | Bit-exact removal of duplicate raw BF16 (`qkvr`/`wo_ud`/`lm_head`) & raw `scodes` scales (**+3.29 GiB** VRAM reclaimed) |
+| `SWA_KV_FP8` | `0` (`bf16`) / `1` (`mxfp8`) | Page-major per-32 UE8M0 MXFP8 target SWA KV (`84,480 B/tok` vs `163,840 B/tok` BF16 = **1.94×** smaller) |
 | `HICACHE_SIZE` | `0` (disabled) | Opt-in pinned Host-DDR5 HiCache size in GB (e.g. `24` adds **+1.10M** global + **+54.9K** SWA tokens over async PCIe DMA on `mxfp8`/`kv8k4v`) |
 | `HOST` / `PORT` | `127.0.0.1` / `30000` | Bind address(es) and port on the host; `HOST` accepts a comma-separated list of IPs and/or the keywords `localhost`, `tailscale`, `lan` (resolved at launch), e.g. `HOST=tailscale,lan,localhost` |
 | `MODEL_DIR` | `~/models/Inkling-2-Mini` | Target checkpoint path |
 | `DFLASH2_DIR` | `~/models/Inkling-2-Mini-DFlash2` | DFlash2 drafter path |
 | `CACHE_DIR` | `~/.cache/inkling2-mini` | Persistent JIT cache for compiled `sm_120` extensions |
 | `MAX_RUNNING_REQUESTS` | `8` | 8 concurrent agents (~0.40 GiB / `20,864` tok DFlash2 draft KV ring + `16` tail snapshots; `INKLING_VATTN=1` & `KV12S_INKERNEL_BIAS=1` armed for `c5–c8`) |
-| `MAX_TOTAL_TOKENS` | `""` (`mxfp8`) / `1048576` (`bf16`) | Empty auto-fills from `MEM_FRACTION` (`1.93M` @ `0.76` shared, `~2.5M` @ `0.86` dedicated in `mxfp8`) |
+| `MAX_TOTAL_TOKENS` | `1048576` (`bf16`) / `""` (`mxfp8`) | Default `1,048,576` in `bf16`; empty auto-fills from `MEM_FRACTION` (`1.93M` @ `0.76` shared, `~2.5M` @ `0.86` dedicated in `mxfp8`) |
 | `MEM_FRACTION` | `0.86` | Use `0.76` on a shared GPU (~13 GiB co-resident models) or `0.86–0.88` on a dedicated 96 GiB card |
 | `CONTEXT_LENGTH` | `524288` | Max per-request context (`KV12S_BF16_SCRATCH=auto` elides the ~2.03 GiB BF16 prefix scratch when direct MXFP8 covers `>= 128` tok) |
 | `MAX_PREFILL_TOKENS` | `7936` | `62 × 128` wave-aligned to RTX PRO 6000's 188 SMs |
@@ -184,7 +189,7 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 | `INKLING_ATTN_MXFP8_QK` | `1` | K-mean smoothed SM120 MXFP8 `QK^T` + exact `gate_sink` LSE (+13% @ 240K, verbatim 238K needle PASS; `MIN_Q=128`; set `0` for exact BF16 `QK^T`) |
 | `KV12S_BF16_SCRATCH` | `auto` | Elides BF16 prefix scratch (`none` with `MXFP8_QK=1` + `MIN_Q=128`, reclaiming ~2.03 GiB); override with `full`, `k_only`, or `none` |
 | `INKLING_MX8DENSE` | `all` | Native SM120 `b12x` MXFP8 for large-M `qkvr` (unified weight dedup) and `o_proj` prefill projections |
-| `INKLING_MOEFUSE` | `swiglu` (`mxfp8`/`kv8k4v`) / `all` (`bf16`) | `swiglu` uses deterministic FP32 MoE combine (eliminates BF16 `atomicAdd` logprob variance & long-context `<think>` loops); `all` adds fused `red.bf16x2` combine for exact SM120 v4 |
+| `INKLING_MOEFUSE` | `swiglu` (`bf16`/`mxfp8`) / `all` (`v4`) | `swiglu` (default) uses deterministic FP32 MoE combine (eliminates BF16 `atomicAdd` logprob variance & long-context `<think>` loops); `all` adds fused `red.bf16x2` combine for legacy SM120 v4 |
 | `KV12S_CUDA` / `KV12S_BLOCK_N` | `1` / `0` | Native SM120 CUDA split-KV decode kernel (`block_n=32`, 512-CTA wave splits, `2.07×` vs Triton); set `KV12S_CUDA=0 KV12S_BLOCK_N=64` for Triton fallback |
 | `KV12S_INKERNEL_BIAS` | `1` | In-kernel `rel_bias` on global `kv12s` verify at `c5+` (`VATTN_BIAS_MIN_TOKENS=33`; zero cost at `c1..c4`) |
 | `KV12S_SETTLE` | `batch` | Packed-KV verify settle mode: `batch` (`LaneGroup`, default, 3 launches/step, `2.86×`), `shared`, or `0` |
@@ -202,10 +207,10 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 
 | Switch | Role |
 |---|---|
-| `INKLING_KV12S=1` (`static`, `FORMAT=kv8m|kv12s|kv8k4v`, `SWA_KV_FP8=1`, `CUDA=1`, `SETTLE=batch`, `BF16_SCRATCH=auto`) | Per-32 UE8M0 MXFP8 global & SWA KV (default, **1.84×** GPU capacity) or lossless 12-bit `kv12s` (`bf16`/`v4`), CUDA `pack_cuda` (`4.65×`), SM120 split-QK CUDA decode (`2.07×` vs Triton, native PTX `cvt.rn.f16x2.e4m3x2`), batched `LaneGroup` settle (`2.86×`), and opt-in `HICACHE_SIZE` DDR5 offload |
+| `INKLING_KV12S=1` (`static`, `FORMAT=kv12s|kv8m|kv8k4v`, `SWA_KV_FP8=0|1`, `CUDA=1`, `SETTLE=batch`, `BF16_SCRATCH=auto`) | Lossless 12-bit packed BF16 global & BF16 SWA KV (default on RTX PRO 6000) or opt-in per-32 UE8M0 MXFP8 (`mxfp8`, **1.84×** GPU capacity), CUDA `pack_cuda` (`4.65×`), SM120 split-QK CUDA decode (`2.07×` vs Triton), batched `LaneGroup` settle (`2.86×`), and opt-in `HICACHE_SIZE` DDR5 offload |
 | `INKLING_ATTN=prefill_swa,prefill_global` + `GATE=all` + `MXFP8_QK=1` (`MIN_Q=128`) | Single-barrier dblbuf SWA `w8` (`154 TFLOPS`, BF16 & MXFP8) + 4w/3cta zero-SMEM `prefill_fwd_mx` + 128-CTA split-K `k_mean` + bank-free direct packed unpack (`1,317 GB/s`) |
 | `INKLING_MX8DENSE=all` | Pre-packed SM120 `b12x` MXFP8 dense GEMMs with unified `qkvr` weight deduplication (auto-refreshes pointer/version after `DROP_DUP_WEIGHTS=1`) |
-| `INKLING_MOEFUSE=swiglu` (`mxfp8`/`kv8k4v`) / `all` (`bf16`) | SM120 `fast_swiglu_quant_1152` (4B packed `x_scales`, `1,358 GB/s`) + deterministic FP32 MoE combine (`swiglu` default, `max \|dLP\| = 0.000000`); `all` adds hoisted `noswap128` CUTLASS 3.x fused `w2` + `red.bf16x2` combine (`bf16`/`v4`) |
+| `INKLING_MOEFUSE=swiglu` (`bf16`/`mxfp8`/`kv8k4v`) / `all` (`v4`) | SM120 `fast_swiglu_quant_1152` (4B packed `x_scales`, `1,358 GB/s`) + deterministic FP32 MoE combine (`swiglu` default, `max \|dLP\| = 0.000000`); `all` adds hoisted `noswap128` CUTLASS 3.x fused `w2` + `red.bf16x2` combine (`v4`) |
 | `INKLING_MOE2=tiles` (NVFP4 + MXFP8) | SM120-swept NVFP4 and MXFP8 (`w2 @ T~2048`) grouped GEMM tile tables |
 | `INKLING_SCODES=1` (`MAX_TOKENS=768`, `DROP_DUP_WEIGHTS=1`) | Lossless 5-bit NVFP4 expert scale codes (`94.9–98.6%` GDDR7) + compact escape tables (`-1.16 GiB` bit-exact raw scale drop) + fused MMA router, parallel top-8, bitmask sort & precomputed dual `w13`/`w2` descriptors (`-88` launches/step) |
 | `INKLING_PREFILL=qkvr_split,bias_layout,quant_once,partial_bf16` | Eliminates redundant QKVR rows, quantizes MoE activations once per token, writes BF16 directly |
@@ -226,7 +231,7 @@ First startup takes ~12–18 minutes while `inkling_attn`, `inkling_moefuse`, `i
 ## Repository Layout
 
 - `scripts/download.sh` — Pinned, SHA-256-verified downloader for `Inkling-2-Mini` and `Inkling-2-Mini-DFlash2`
-- `scripts/launch.sh` — Generalized Docker launcher for 1× RTX PRO 6000 Blackwell (`sm_120`) with `KV_CACHE_MODE=mxfp8|bf16|kv8k4v` & opt-in `HICACHE_SIZE`
+- `scripts/launch.sh` — Generalized Docker launcher for 1× RTX PRO 6000 Blackwell (`sm_120`) with `KV_CACHE_MODE=bf16|v4|mxfp8|kv8k4v` (`bf16` default) & opt-in `HICACHE_SIZE`
 - `bench/` — Matched serving/long-context speed suite (`ab_compare.py`) and BF16-reference KV quality suite (`kv_quality_bench.py`)
 - `overlay/` — Full `PYTHONPATH` runtime overlay ported and tuned for `sm_120` (no SGLang image rebuild required), including standalone kernel microbenchmarks under `overlay/tools/`
 - `patches/sm120-adaptation.patch` — Unified diff of the initial `sm_121` → `sm_120` port against upstream `knapcio/Inkling-2-Mini-1x-DGX-Spark`

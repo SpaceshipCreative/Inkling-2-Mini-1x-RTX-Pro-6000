@@ -26,26 +26,30 @@ RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
 GPU_DEVICE="${GPU_DEVICE:-all}"
 
 # KV cache mode preset (individual env vars below still override any preset field):
-#   mxfp8  (default)  — MXFP8 KV stack: kv8m global (16,904 B/tok) + MXFP8 SWA (84,480 B/tok) +
-#                       DROP_DUP_WEIGHTS=1 (+3.29 GiB bit-exact) + uncapped MAX_TOTAL_TOKENS=""
+#   bf16   (default)  — lossless BF16-exact KV stack: kv12s global (24,864 B/tok) + BF16 SWA (163,840 B/tok) +
+#                       DROP_DUP_WEIGHTS=0 + MAX_TOTAL_TOKENS=1048576 + deterministic INKLING_MOEFUSE=swiglu
+#   v4                — classic SM120 v4 preset: lossless kv12s global + BF16 SWA + DROP_DUP_WEIGHTS=0 + INKLING_MOEFUSE=all
+#   mxfp8  (opt-in)   — MXFP8 KV stack (default on rtx-pro-4500 32 GiB): kv8m global (16,904 B/tok) + MXFP8 SWA (84,480 B/tok) +
+#                       DROP_DUP_WEIGHTS=1 (+3.29 GiB bit-exact) + uncapped MAX_TOTAL_TOKENS="" + INKLING_MOEFUSE=swiglu
 #                       (~1.93M global + 96.5K SWA @ MEM_FRACTION=0.76 shared; ~2.5M+ @ 0.86 dedicated)
-#   bf16   (SM120 v4) — lossless BF16-exact KV stack: kv12s global (24,864 B/tok) + BF16 SWA (163,840 B/tok) +
-#                       DROP_DUP_WEIGHTS=0 + MAX_TOTAL_TOKENS=1048576 (exact v4 recipe)
 #   kv8k4v (opt-in)   — ultra-capacity asymmetric K=MXFP8 / V=INT4 global (13,576 B/tok) + MXFP8 SWA + DROP_DUP_WEIGHTS=1
 # Optional Host DDR5 offload (works with mxfp8 and kv8k4v): set HICACHE_SIZE=24 (GB) for async PCIe DMA offload.
-KV_CACHE_MODE="${KV_CACHE_MODE:-mxfp8}"
+KV_CACHE_MODE="${KV_CACHE_MODE:-bf16}"
 case "$KV_CACHE_MODE" in
+  bf16)
+    _DEF_KV_FMT="kv12s"; _DEF_SWA_FP8="0"; _DEF_DROP_DUP="0"; _DEF_MAX_TOK="1048576"; _DEF_MOEFUSE="swiglu"
+    ;;
+  v4)
+    _DEF_KV_FMT="kv12s"; _DEF_SWA_FP8="0"; _DEF_DROP_DUP="0"; _DEF_MAX_TOK="1048576"; _DEF_MOEFUSE="all"
+    ;;
   mxfp8)
     _DEF_KV_FMT="kv8m"; _DEF_SWA_FP8="1"; _DEF_DROP_DUP="1"; _DEF_MAX_TOK=""; _DEF_MOEFUSE="swiglu"
-    ;;
-  bf16|v4)
-    _DEF_KV_FMT="kv12s"; _DEF_SWA_FP8="0"; _DEF_DROP_DUP="0"; _DEF_MAX_TOK="1048576"; _DEF_MOEFUSE="all"
     ;;
   kv8k4v)
     _DEF_KV_FMT="kv8k4v"; _DEF_SWA_FP8="1"; _DEF_DROP_DUP="1"; _DEF_MAX_TOK=""; _DEF_MOEFUSE="swiglu"
     ;;
   *)
-    echo "Unknown KV_CACHE_MODE: $KV_CACHE_MODE (expected: mxfp8, bf16, or kv8k4v)" >&2; exit 1
+    echo "Unknown KV_CACHE_MODE: $KV_CACHE_MODE (expected: bf16, v4, mxfp8, or kv8k4v)" >&2; exit 1
     ;;
 esac
 
@@ -62,7 +66,7 @@ MAX_PREFILL_TOKENS="${MAX_PREFILL_TOKENS:-7936}"
 PREFILL_GRAPH_BS="${PREFILL_GRAPH_BS:-4 8 12 16 20 24 28 32 48 64 80 96 112 128 144 160 176 192 208 224 240 256 288 320 352 384 416 448 480 512 576 640 704 768 832 896 960 1024 1280 1536 1792 2048 2304 2560 2816 3072 3328 3584 3968 4608 5120 5632 6144 6656 7168 7680 7936}"
 MAX_JOBS="${MAX_JOBS:-8}"
 # Upstream v2.9.5-v2.9.8 + SM120 v2 kernel & calibration knobs (override any env var to A/B test):
-KV12S_FORMAT="${KV12S_FORMAT:-$_DEF_KV_FMT}"        # kv8m (mxfp8 default), kv12s (bf16/v4 lossless), kv8k4v (K=MXFP8 V=asym-u4)
+KV12S_FORMAT="${KV12S_FORMAT:-$_DEF_KV_FMT}"        # kv12s (bf16/v4 lossless default), kv8m (mxfp8), kv8k4v (K=MXFP8 V=asym-u4)
 KV12S_OVERFLOW_HEADS="${KV12S_OVERFLOW_HEADS:-}"    # empty = auto (2048 for kv12s, 1 for kv8m/kv8k4v)
 KV12S_FALLBACK_PAGES="${KV12S_FALLBACK_PAGES:-}"    # empty = auto (64 for kv12s, 0 for kv8m/kv8k4v)
 DROP_DUP_WEIGHTS="${DROP_DUP_WEIGHTS:-$_DEF_DROP_DUP}"  # 1 = free duplicate raw BF16 (qkvr/wo_ud/lm_head) & raw scodes scales (+3.29 GiB bit-exact)
@@ -77,7 +81,7 @@ KV12S_SPLIT_MULT="${KV12S_SPLIT_MULT:-2}"          # split-KV SM multiplier (2=m
 KV12S_BLOCK_N="${KV12S_BLOCK_N:-0}"                # 0=stock(32, required for SM120 CUDA kernel); set 64 with KV12S_CUDA=0 for Triton BN=64
 KV12S_BF16_SCRATCH="${KV12S_BF16_SCRATCH:-auto}"   # auto ('none' when MXFP8_QK+DIRECT covers >=128 tok, reclaiming 2.03 GiB), full, k_only, or none
 INKLING_ATTN_MXFP8_MIN_Q="${INKLING_ATTN_MXFP8_MIN_Q:-128}"  # aligns with PREFILL_SCRATCH_MIN_TOKENS=128 so all scratch buckets use direct MXFP8
-INKLING_MOEFUSE="${INKLING_MOEFUSE:-$_DEF_MOEFUSE}"  # swiglu (deterministic FP32 MoE combine, default for mxfp8/kv8k4v) | all (bf16/v4 default)
+INKLING_MOEFUSE="${INKLING_MOEFUSE:-$_DEF_MOEFUSE}"  # swiglu (deterministic FP32 MoE combine, default for bf16/mxfp8/kv8k4v) | all (v4 legacy)
 INKLING_MOEFUSE_COMBINE_MIN_TOKENS="${INKLING_MOEFUSE_COMBINE_MIN_TOKENS:-769}"  # closes 769..1023 dead zone above INKLING_SCODES_MAX_TOKENS=768
 INKLING_MX8DENSE_MIN_SINGLE="${INKLING_MX8DENSE_MIN_SINGLE:-}"      # optional SM120 override from calibrate_sm120.py --only mx8dense
 INKLING_MX8DENSE_MIN_SPLIT_QR="${INKLING_MX8DENSE_MIN_SPLIT_QR:-}"  # optional hybrid 3-source ([q|rest] MXFP8 + k/v BF16 cuBLAS) cutoff
