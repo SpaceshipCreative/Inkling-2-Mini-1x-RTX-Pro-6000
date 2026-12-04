@@ -81,6 +81,24 @@ Measured using [`bench/ab_compare.py`](bench/ab_compare.py) (`--needle-240k`, ze
 | **239.5K** | `35.985 s` (`6,656 tok/s`) | **`18.406 s`** (`13,012`) / **`271.7 tok/s`** | **`21.038 s`** (`11,384`) / `238.8 tok/s` | **1.71× (+71.0%, -14.95 s)** |
 | **238K Needle** | — | **`18.702 s` — PASS** (`248–266 tok/s`) | **`20.904 s` — PASS** (`243.3 tok/s`, `ALPHA-9003-9472`) | Verbatim recall PASS |
 
+### Extended Serving, Multi-Agent & DFlash2 Telemetry (`KV_CACHE_MODE=mxfp8`, 300 W)
+
+Measured live with the extended [`bench/ab_compare.py`](bench/ab_compare.py) suite (`KV_CACHE_MODE=mxfp8`, `INKLING_MOEFUSE=swiglu`, `HICACHE_SIZE=0`, `300 W` Max-Q cap, `MEM_FRACTION=0.76` shared GPU) — adding open-ended **c1 Prose**, **1024-token sustained decode**, **c8 concurrency**, **warm 32K prefix-cache multi-turn** (`inkling_dftail`), **16K code-edit (`pcopy`)**, and per-workload DFlash2 acceptance (`acc` tok/step), step time, and p95 SSE chunk ITL:
+
+| Workload | Throughput | TTFT | DFlash2 `acc` / Step | p95 ITL / Notes |
+|---|---:|---:|---:|---|
+| **c1 Open-Ended Prose (`T=0.7`, 512 tok)** | **`246.8 tok/s`** (`274.7` peak) | `40.4 ms` | `2.46 tok/step` (`9.89 ms`) | `10.58 ms` — realistic lower-bound prose decode |
+| **c1 Code (`T=0`, 256 tok)** | **`371.1 tok/s`** (`433.7` peak) | `39.5 ms` | `3.56 tok/step` (`9.54 ms`) | `10.39 ms` |
+| **c1 Reasoning (`T=0.8`, 256 tok)** | **`544.0 tok/s`** (`584.3` peak) | `40.4 ms` | `5.12 tok/step` (`9.29 ms`) | `10.26 ms` |
+| **c1 Sustained Prose (`T=0.7`, 1024 tok)** | **`256.0 tok/s`** | `41.4 ms` | `2.61 tok/step` (`10.17 ms`) | `10.89 ms` — full 1K-token horizon |
+| **c1 Sustained Code (`T=0`, 1024 tok)** | **`366.6 tok/s`** | `42.0 ms` | `3.58 tok/step` (`9.76 ms`) | `10.52 ms` — full 1K-token horizon |
+| **c4 Concurrent (`T=0`, 4×256)** | **`751.2 agg tok/s`** (`225.3` per-req) | `76.6 ms` | — | `1.363 s` wall |
+| **c8 Concurrent (`T=0`, 8×256)** | **`1,045.4 agg tok/s`** (`143.6` per-req) | `109.5 ms` | — | `23.35 ms` p95 ITL, `1.959 s` wall (`VATTN` + inkernel bias) |
+| **Warm `31.8K` Prefix Multi-Turn (`c1`, `31,744` cached)** | **`553.2 tok/s`** (`581.6` peak) | **`94.6 ms`** (`60.4 ms` best) | **`5.95 tok/step`** (`10.72 ms`) | `14.4–22.6×` faster TTFT vs `1.364 s` cold (`inkling_dftail`) |
+| **Warm `31.8K` Prefix Concurrent (`c4`, `31,744` cached)** | **`744.6 agg tok/s`** (`322.3` per-req) | `216.4 ms` | — | `1.375 s` wall (4-agent shared codebase) |
+| **`16.0K` Code Edit / Quoting (`T=0`, 512 tok)** | **`424.6 tok/s`** (`24,416` prefill) | `0.656 s` | **`4.45 tok/step`** (`10.47 ms`) | `11.47 ms` p95 ITL (`INKLING_DFLASH_PCOPY=12`) |
+| **Long-Context (`14.7K → 239.5K`, 300 W)** | **`25,495 → 13,549 tok/s`** prefill | `0.575 → 17.68 s` | `3.56–4.27 tok/step` (`9.7–12.6 ms`) | `278.8–427.6 tok/s` dec; **`238K` needle PASS (`302.3 tok/s`)** |
+
 ### KV Cache Quality & Ablation vs Pure BF16 Reference (`bench/kv_quality_bench.py`)
 
 Measured live on RTX PRO 6000 (`MEM_FRACTION=0.76` shared GPU) against a **Pure BF16 Reference** (uncompressed BF16 global & SWA KV, no MXFP8 KV quantization) using [`bench/kv_quality_bench.py`](bench/kv_quality_bench.py):
