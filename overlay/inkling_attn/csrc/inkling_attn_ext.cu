@@ -39,8 +39,9 @@ inkling_attn::PackedKVView parse_packed_kv(const std::vector<torch::Tensor>& pla
                     ex.dim() == 5 && ex.size(0) == sm.size(0) && ex.size(1) == 2 && ex.size(2) == 128 &&
                     ex.size(3) == sm.size(3) && ex.size(4) == 4 &&
                     sm.select(0, 0).is_contiguous() && ex.select(0, 0).is_contiguous() &&
-                    sm.stride(0) == ex.stride(0),
-                "inkling_attn: invalid MXFP8 SWA layout or page stride");
+                    sm.stride(0) == ex.stride(0) &&
+                    aligned(sm.data_ptr(), 16) && aligned(ex.data_ptr(), 4) && sm.stride(0) % 16 == 0,
+                "inkling_attn: invalid MXFP8 SWA layout, alignment or page stride");
     inkling_attn::PackedKVView pv{};
     pv.sm = sm.data_ptr<uint8_t>();
     pv.ex = ex.data_ptr<uint8_t>();
@@ -156,7 +157,8 @@ __global__ void zero_tail_rows(__nv_bfloat16* y, long long y_st, int cols, const
 
 template <bool kLocal, bool kPacked, int kW, bool kPackedKV, bool kGate = false>
 void launch_w(const Params& p, dim3 blocks, cudaStream_t stream) {
-  constexpr int smem = inkling_attn::tstage_bytes(kW);
+  constexpr bool kSwaFP8 = (kLocal && kPackedKV);
+  constexpr int smem = inkling_attn::tstage_bytes(kW, kSwaFP8);
   static bool configured[256] = {};  // per instantiation and device (the attribute is per context)
   int dev = 0;
   C10_CUDA_CHECK(cudaGetDevice(&dev));
@@ -408,7 +410,8 @@ void fwd(const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
   }
   if (packed_kv && window_left >= 0) {
     // Direct MXFP8 SWA prefill (kv_mode=3, local sliding window): 4-warp or 8-warp, gated or ungated.
-    const bool use_swa_w8 = (warps == 4 && w8_from_keys == 1 && p.total_q > 4096);
+    // With cp.async compact-FP8 staging, 8-warp 1-barrier beats 4-warp from T >= 4096 on SM120.
+    const bool use_swa_w8 = (warps == 4 && w8_from_keys == 1 && p.total_q >= 4096);
     const dim3 swa_blocks = use_swa_w8 ? dim3(static_cast<unsigned>(grid8)) : blocks;
     const int64_t swa_warps = use_swa_w8 ? 8 : warps;
     if (gated) {
