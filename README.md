@@ -8,45 +8,6 @@ An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://hugging
 
 ---
 
-## Why This Adaptation Exists (RTX PRO 6000 `sm_120` vs DGX Spark GB10 `sm_121`)
-
-The upstream recipe targets DGX Spark (GB10, `sm_121`, ARM64, 128 GiB unified LPDDR5X at ~273 GB/s). Moving and tuning it for **RTX PRO 6000 Blackwell** (`sm_120`, 188 SMs, 128 MiB L2, x86_64, 96 GiB discrete GDDR7 at ~1.8 TB/s) involves five targeted changes:
-
-1. **Port hardcoded `sm_121a` / `(12, 1)` guards to `sm_120a` / `(12, 0)`**
-   All upstream CUDA kernels use standard SM80/SM90/SM120 instructions (`mma.sync`, `cp.async`, PDL, FlashInfer CUTLASS SM120 NVFP4 grouped GEMM). Only nvcc's architecture-accelerated suffix (`sm_121a` vs `sm_120a`) and two runtime capability checks blocked `sm_120` (recorded in [`patches/sm120-adaptation.patch`](patches/sm120-adaptation.patch)).
-
-2. **SM 120-native prefill & decode kernels, CUTLASS fusions & 188-SM calibration (all bit-exact)**
-   - **`inkling_attn` (`sm_120a`, PRs #10, #17, #18)**: Scale-folded `log2e` softmax, warp-wide skip on `o *= alpha`, software-pipelined `ldsm_x4`/`ldsm_x4_t` across **all 48 visits** (40 SWA + 8 global), pre-packed `projp` caching (`INKLING_ATTN_CACHE_PROJP=1`), **4-warp/3-CTA `prefill_fwd_mx` with zero-SMEM warp-shuffle `rel_bias`, peeled hot loop, and 128-CTA split-K `compute_k_mean`** (PR #10), **bank-conflict-free 4-warp `unpack_kv12s_kv_mxk_mxv`** (`1,317 GB/s`, `1.27–1.50×`, PR #17), **SWA `prefill_fwd` compile-time `has_bias` dead-branch elimination + single-barrier double-buffered `sK[2]`/`sV[2]` zero-SMEM `w8`** (`154 TFLOPS`, PR #18), and **batch-wide K-mean smoothed MXFP8 `QK^T` with exact `gate_sink` LSE add-back** (`INKLING_ATTN_MXFP8_QK=1`, `INKLING_ATTN_MXFP8_QK_SMOOTH=1`, `INKLING_ATTN_MXFP8_DIRECT_KV12S=1`).
-   - **`inkling_mx8dense` (`b12x`)**: Native SM120 MXFP8 block-scaled dense GEMMs for large-M `qkvr` and `o_proj` prefill projections, pre-packed with unified weight deduplication at model load time and wired outermost (`mx8dense -> wide -> prefill -> stock`) via its dedicated `_hook.py` so all 28 3-source `qkvr` visits run on `b12x` MXFP8.
-   - **`inkling_moefuse` (`sm_120`, PRs #8, #17)**: SM120-tuned `fast_swiglu_quant_1152` (160 threads/CTA, vectorized `uint4` loads, 4-byte packed `uint32` `x_scales` stores at `1,358 GB/s`, reciprocal caps, `min_rows=1024`) plus custom zero-SMEM CUTLASS 3.x SM120 `FusedW2CombineEpilogue` with hoisted metadata, `>> 3` top-k div, and `noswap128` auto dispatch for `T > 1024` (`-17.6%` to `-19.3%`, PR #8).
-   - **`inkling_prologue` (PR #19)** & **`inkling_dftail` (PR #12)**: Fused 5-warp SM120 CUDA `k_fused_qr_l2_clip_sm120` across all 48 layers (`1,410 GB/s` cold / `1.25–1.48×` L2-warm, `0` bit diffs, PR #19) and skipped overwritten intermediate DFlash2 draft-KV-ring prefill chunks (`-38` to `-48 ms` @ 117K / `-84` to `-106 ms` @ 240K, PR #12).
-   - **SM120-native bit-exact decode & prefill kernels (PRs #1–#20)**:
-     - **`inkling_wide` (PR #1)**: Narrow-`kBN` streaming `bf16x` kernels (`INKLING_WIDE_NARROW=1`, `INKLING_WIDE_MIN_M_KIND=qkvr=1`) + 2-kernel PDL L2 split-K reduce (`qkvr` M=8 `94.5%` GDDR7 peak, `wo_ud` M=32 `1.94×`, `0` bit diffs).
-     - **`inkling_kv12s` (PRs #2, #11, #17)**: Native SM120 CUDA split-KV decode/verify kernel (`KV12S_CUDA=1`, `KV12S_BLOCK_N=0`, **`2.07×` vs Triton** on 240K `qlen=8`, **`90.4%` GDDR7 peak**), **tail-wave PDL + `KV12S_SETTLE=batch` (`LaneGroup`, `2.86×` / `-567 µs/step`)** (PR #11), and **128-bit vectorized CUDA `k_kv12s_pack_sm120`** (`4.65×` vs Triton, `0` bit diffs, PR #17).
-     - **`inkling_scodes` (PRs #3, #15)**: Double-buffered `smem_SFA` (`w13 c1/c4`: **`94.9% / 98.6%`**, `w2 c1/c4`: **`88.7% / 93.9%`**) + **fused SM120 decode MoE glue** (Split-K=6 `m16n8k16` router + parallel `T`-CTA exact `_route_topk` + 1-CTA bitmask sort + precomputed dual `w13`/`w2` CUTLASS descriptors eliminating `88×/step` launches + bank-conflict-free scale decode: `-158` to `-213 µs/step`, PR #15).
-     - **`inkling_cert` (PR #4)**: Parallel `SC/RT/NV` prefetch + `MR=2` double-buffered `certwide` (`screen M=8`: **`90.1%` / `1.24×`**, `M=16`: **`1.54×`**, `0` bit diffs).
-     - **`inkling_vattn` (PRs #5, #16)**: Zero-barrier SM120 CUDA `combine_gate_sink` with **Warp-0 SMEM broadcast (`3.02–7.80×` vs Triton)** + **single-launch `m16n8k16` paired global `k_dynamic`/`v_dynamic` projection** (`2.56×` / `-51.2 µs/step` at `c4`, PR #16).
-     - **`inkling_pfuse` / `inkling_phoist` (PRs #6, #13, #14)**: Bit-exact SM120 CUDA decode fusion across all 94 `resnorm`/`loop_mix`/`controller_down` + native `m16n8k16` `controller_mix` + 1-warp PDL `rms_norm` (PRs #6, #13), plus **L2-tiled `BM=64` prefill `k_mix3_bm64_chunk` + PDL `k_rms_norm_chunk3` + 1-pass `k_stats_dest_prefill` + single-read `resnorm`** (`~-228 ms` @ 117K / `~-471 ms` @ 240K, PR #14).
-     - **`inkling_draftbytes` / `inkling_dfbytes` (PRs #7, #9, #20)**: Zero-shuffle SM120 `w8gemv` across **all 30/30 DFlash2 drafter linears** (`-125 µs/step`, `1.37×` @ `M=8`, `hot8 65K` **`94.1%`** GDDR7 peak, PRs #7 & #9) plus SM120 `w8gemv` in-place `out=` dispatch for opt-in `DFLASH_CTX8=1` (`1.51–1.78×` vs BF16, `5.24×` vs `b12x`, PR #20).
-
-3. **188-SM wave-aligned prefill chunking & `pfuse`/`phoist` tuning (bit-exact)**
-   - `MAX_PREFILL_TOKENS=7936` (`62 × 128`) aligns global attention (1,488 CTAs = 7.91 waves), `pfuse loop_mix` (744 CTAs = 3.96 waves), QKVR, and MoE to RTX PRO 6000's 188 SMs instead of spilling a tiny straggler wave at `8192`.
-   - **2-pass cached-row `_resnorm_2pass_q1_kernel` + `row_warps=8`**: caches the 9 combined chunks in registers for `NQ=1` (`~85%` of calls) to eliminate the 3rd full DRAM pass over 6 BF16 sources (**2.40× faster**: `464.0 → 193.5 µs` at `T=7936`, bit-exact).
-   - **`_stats_dest_kernel` `num_warps=8` (`+18.8%`)**, **`_down_visit_kernel` MLP split-K at `T ≤ 8192` (`split=True, num_warps=8`, `+29.1%`)**, and **`_mix1_hoist_kernel` hoisted `SP/SI/BP/BI` loads + MLP `SPLIT_D=3`** (`744` CTAs = `1.98` waves, `+8.7–11.1%`, bit-exact), with `INKLING_PFUSE_STAGES1=2` (101 KB SMEM safe) and `INKLING_PFUSE_LOOP_NORM=fused` default (avoids 219 MB FP32 L2 eviction under the 280 W cap).
-
-4. **Disable GB10 bandwidth-wall verify capping and unified-memory workarounds**
-   - `INKLING_VERIFY_CAP` / `DFCAP` is left off (its stopping price was fitted to GB10's ~240 GB/s floor).
-   - `LOAD_NOMMAP=1` and `memguard.sh` are omitted on discrete VRAM.
-
-5. **Opt-in multimodal on `kv12s`, right-sized SWA, observability & prefill CUDA graphs ON**
-   - `MM=0` (default) runs text-only; `MM=1` enables SGLang `--enable-multimodal --mm-io-worker-num 1` directly on top of `inkling_kv12s` (no BF16 gather) with `inkling_mm` per-request and in-flight vision-token bounds (`16384`).
-   - `--swa-full-tokens-ratio 0.05` allocates `52,352` SWA tokens (~8.0 GiB) to avoid multi-session SWA eviction (set `SWA_RATIO=0.025` for `26,112` tokens / `-4.0 GiB` if VRAM-tight).
-   - `--enable-metrics` and `--enable-cache-report` are enabled by default for Prometheus scraping (`/metrics`) and OpenAI `cached_tokens` reporting.
-   - Prefill CUDA graphs stay **ON** (57 wave-aligned buckets up to `7936`, 7.64 GiB).
-   - `KV12S_SETTLE=batch` (`LaneGroup`, PR #11) settles all 8 packed global visits in 3 batched launches instead of 24 per-visit launches (`2.86×` / `-567 µs/step`, bit-identical).
-
----
-
 ## Verified Results on RTX PRO 6000 Blackwell Max-Q (96 GiB, 300 W)
 
 Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, 300 W power cap, driver `620.73.04`, x86_64) running the default `KV_CACHE_MODE=mxfp8` recipe (`kv8m` global KV, `SWA_KV_FP8=1`, `DROP_DUP_WEIGHTS=1`, `INKLING_MOEFUSE=swiglu`, `HICACHE_SIZE=0`, `MEM_FRACTION=0.76` shared GPU) with [`bench/ab_compare.py`](bench/ab_compare.py):
@@ -123,6 +84,45 @@ Measured on RTX PRO 6000 Blackwell (`cuda:0`, sustained streaming GDDR7 ceiling 
   - **Decode**: **`+60.4%`** on `c1` code (`236.9 → 380.1 tok/s`), **`+66.1%`** on `c1` reasoning (`318.0 → 528.3 tok/s`, `563.2` peak), **`+43.8%`** on `c4` concurrent (`556.9 → 801.0 tok/s`), and **`248.0–271.7 tok/s`** at `238K–239.5K` context with **2.0×** global KV capacity (`1,048,576` tokens).
   - **Bit-exactness & stability**: All 20 PRs preserve native target weights, pass 50× CUDA-graph replay bit-exactness, and pass verbatim 238K needle-in-a-haystack retrieval (`ALPHA-10003-9472` PASS across repeated runs with 0 `kv12s` overflows and 0 fallbacks).
 - **Verification, calibration & profiling tools:** `overlay/tools/gpu_check_sm120_v2.py` (kernel accuracy, CUDA-graph, and microbenchmark suite), `overlay/tools/calibrate_sm120.py` (cold-L2 SM120 sweep for `wide`, `pico12`, `moe2`, `mx8dense`, `ctx8`, and `dfaccept`), and `scripts/profile_nsys.sh` + `bench/analyze_nsys.py` (Nsight Systems profiler with CUTLASS CTA-tile Pareto rollup).
+
+---
+
+## Why This Adaptation Exists (RTX PRO 6000 `sm_120` vs DGX Spark GB10 `sm_121`)
+
+The upstream recipe targets DGX Spark (GB10, `sm_121`, ARM64, 128 GiB unified LPDDR5X at ~273 GB/s). Moving and tuning it for **RTX PRO 6000 Blackwell** (`sm_120`, 188 SMs, 128 MiB L2, x86_64, 96 GiB discrete GDDR7 at ~1.8 TB/s) involves five targeted changes:
+
+1. **Port hardcoded `sm_121a` / `(12, 1)` guards to `sm_120a` / `(12, 0)`**
+   All upstream CUDA kernels use standard SM80/SM90/SM120 instructions (`mma.sync`, `cp.async`, PDL, FlashInfer CUTLASS SM120 NVFP4 grouped GEMM). Only nvcc's architecture-accelerated suffix (`sm_121a` vs `sm_120a`) and two runtime capability checks blocked `sm_120` (recorded in [`patches/sm120-adaptation.patch`](patches/sm120-adaptation.patch)).
+
+2. **SM 120-native prefill & decode kernels, CUTLASS fusions & 188-SM calibration (all bit-exact)**
+   - **`inkling_attn` (`sm_120a`, PRs #10, #17, #18)**: Scale-folded `log2e` softmax, warp-wide skip on `o *= alpha`, software-pipelined `ldsm_x4`/`ldsm_x4_t` across **all 48 visits** (40 SWA + 8 global), pre-packed `projp` caching (`INKLING_ATTN_CACHE_PROJP=1`), **4-warp/3-CTA `prefill_fwd_mx` with zero-SMEM warp-shuffle `rel_bias`, peeled hot loop, and 128-CTA split-K `compute_k_mean`** (PR #10), **bank-conflict-free 4-warp `unpack_kv12s_kv_mxk_mxv`** (`1,317 GB/s`, `1.27–1.50×`, PR #17), **SWA `prefill_fwd` compile-time `has_bias` dead-branch elimination + single-barrier double-buffered `sK[2]`/`sV[2]` zero-SMEM `w8`** (`154 TFLOPS`, PR #18), and **batch-wide K-mean smoothed MXFP8 `QK^T` with exact `gate_sink` LSE add-back** (`INKLING_ATTN_MXFP8_QK=1`, `INKLING_ATTN_MXFP8_QK_SMOOTH=1`, `INKLING_ATTN_MXFP8_DIRECT_KV12S=1`).
+   - **`inkling_mx8dense` (`b12x`)**: Native SM120 MXFP8 block-scaled dense GEMMs for large-M `qkvr` and `o_proj` prefill projections, pre-packed with unified weight deduplication at model load time and wired outermost (`mx8dense -> wide -> prefill -> stock`) via its dedicated `_hook.py` so all 28 3-source `qkvr` visits run on `b12x` MXFP8.
+   - **`inkling_moefuse` (`sm_120`, PRs #8, #17)**: SM120-tuned `fast_swiglu_quant_1152` (160 threads/CTA, vectorized `uint4` loads, 4-byte packed `uint32` `x_scales` stores at `1,358 GB/s`, reciprocal caps, `min_rows=1024`) plus custom zero-SMEM CUTLASS 3.x SM120 `FusedW2CombineEpilogue` with hoisted metadata, `>> 3` top-k div, and `noswap128` auto dispatch for `T > 1024` (`-17.6%` to `-19.3%`, PR #8).
+   - **`inkling_prologue` (PR #19)** & **`inkling_dftail` (PR #12)**: Fused 5-warp SM120 CUDA `k_fused_qr_l2_clip_sm120` across all 48 layers (`1,410 GB/s` cold / `1.25–1.48×` L2-warm, `0` bit diffs, PR #19) and skipped overwritten intermediate DFlash2 draft-KV-ring prefill chunks (`-38` to `-48 ms` @ 117K / `-84` to `-106 ms` @ 240K, PR #12).
+   - **SM120-native bit-exact decode & prefill kernels (PRs #1–#20)**:
+     - **`inkling_wide` (PR #1)**: Narrow-`kBN` streaming `bf16x` kernels (`INKLING_WIDE_NARROW=1`, `INKLING_WIDE_MIN_M_KIND=qkvr=1`) + 2-kernel PDL L2 split-K reduce (`qkvr` M=8 `94.5%` GDDR7 peak, `wo_ud` M=32 `1.94×`, `0` bit diffs).
+     - **`inkling_kv12s` (PRs #2, #11, #17)**: Native SM120 CUDA split-KV decode/verify kernel (`KV12S_CUDA=1`, `KV12S_BLOCK_N=0`, **`2.07×` vs Triton** on 240K `qlen=8`, **`90.4%` GDDR7 peak**), **tail-wave PDL + `KV12S_SETTLE=batch` (`LaneGroup`, `2.86×` / `-567 µs/step`)** (PR #11), and **128-bit vectorized CUDA `k_kv12s_pack_sm120`** (`4.65×` vs Triton, `0` bit diffs, PR #17).
+     - **`inkling_scodes` (PRs #3, #15)**: Double-buffered `smem_SFA` (`w13 c1/c4`: **`94.9% / 98.6%`**, `w2 c1/c4`: **`88.7% / 93.9%`**) + **fused SM120 decode MoE glue** (Split-K=6 `m16n8k16` router + parallel `T`-CTA exact `_route_topk` + 1-CTA bitmask sort + precomputed dual `w13`/`w2` CUTLASS descriptors eliminating `88×/step` launches + bank-conflict-free scale decode: `-158` to `-213 µs/step`, PR #15).
+     - **`inkling_cert` (PR #4)**: Parallel `SC/RT/NV` prefetch + `MR=2` double-buffered `certwide` (`screen M=8`: **`90.1%` / `1.24×`**, `M=16`: **`1.54×`**, `0` bit diffs).
+     - **`inkling_vattn` (PRs #5, #16)**: Zero-barrier SM120 CUDA `combine_gate_sink` with **Warp-0 SMEM broadcast (`3.02–7.80×` vs Triton)** + **single-launch `m16n8k16` paired global `k_dynamic`/`v_dynamic` projection** (`2.56×` / `-51.2 µs/step` at `c4`, PR #16).
+     - **`inkling_pfuse` / `inkling_phoist` (PRs #6, #13, #14)**: Bit-exact SM120 CUDA decode fusion across all 94 `resnorm`/`loop_mix`/`controller_down` + native `m16n8k16` `controller_mix` + 1-warp PDL `rms_norm` (PRs #6, #13), plus **L2-tiled `BM=64` prefill `k_mix3_bm64_chunk` + PDL `k_rms_norm_chunk3` + 1-pass `k_stats_dest_prefill` + single-read `resnorm`** (`~-228 ms` @ 117K / `~-471 ms` @ 240K, PR #14).
+     - **`inkling_draftbytes` / `inkling_dfbytes` (PRs #7, #9, #20)**: Zero-shuffle SM120 `w8gemv` across **all 30/30 DFlash2 drafter linears** (`-125 µs/step`, `1.37×` @ `M=8`, `hot8 65K` **`94.1%`** GDDR7 peak, PRs #7 & #9) plus SM120 `w8gemv` in-place `out=` dispatch for opt-in `DFLASH_CTX8=1` (`1.51–1.78×` vs BF16, `5.24×` vs `b12x`, PR #20).
+
+3. **188-SM wave-aligned prefill chunking & `pfuse`/`phoist` tuning (bit-exact)**
+   - `MAX_PREFILL_TOKENS=7936` (`62 × 128`) aligns global attention (1,488 CTAs = 7.91 waves), `pfuse loop_mix` (744 CTAs = 3.96 waves), QKVR, and MoE to RTX PRO 6000's 188 SMs instead of spilling a tiny straggler wave at `8192`.
+   - **2-pass cached-row `_resnorm_2pass_q1_kernel` + `row_warps=8`**: caches the 9 combined chunks in registers for `NQ=1` (`~85%` of calls) to eliminate the 3rd full DRAM pass over 6 BF16 sources (**2.40× faster**: `464.0 → 193.5 µs` at `T=7936`, bit-exact).
+   - **`_stats_dest_kernel` `num_warps=8` (`+18.8%`)**, **`_down_visit_kernel` MLP split-K at `T ≤ 8192` (`split=True, num_warps=8`, `+29.1%`)**, and **`_mix1_hoist_kernel` hoisted `SP/SI/BP/BI` loads + MLP `SPLIT_D=3`** (`744` CTAs = `1.98` waves, `+8.7–11.1%`, bit-exact), with `INKLING_PFUSE_STAGES1=2` (101 KB SMEM safe) and `INKLING_PFUSE_LOOP_NORM=fused` default (avoids 219 MB FP32 L2 eviction under the 280 W cap).
+
+4. **Disable GB10 bandwidth-wall verify capping and unified-memory workarounds**
+   - `INKLING_VERIFY_CAP` / `DFCAP` is left off (its stopping price was fitted to GB10's ~240 GB/s floor).
+   - `LOAD_NOMMAP=1` and `memguard.sh` are omitted on discrete VRAM.
+
+5. **Opt-in multimodal on `kv12s`, right-sized SWA, observability & prefill CUDA graphs ON**
+   - `MM=0` (default) runs text-only; `MM=1` enables SGLang `--enable-multimodal --mm-io-worker-num 1` directly on top of `inkling_kv12s` (no BF16 gather) with `inkling_mm` per-request and in-flight vision-token bounds (`16384`).
+   - `--swa-full-tokens-ratio 0.05` allocates `52,352` SWA tokens (~8.0 GiB) to avoid multi-session SWA eviction (set `SWA_RATIO=0.025` for `26,112` tokens / `-4.0 GiB` if VRAM-tight).
+   - `--enable-metrics` and `--enable-cache-report` are enabled by default for Prometheus scraping (`/metrics`) and OpenAI `cached_tokens` reporting.
+   - Prefill CUDA graphs stay **ON** (57 wave-aligned buckets up to `7936`, 7.64 GiB).
+   - `KV12S_SETTLE=batch` (`LaneGroup`, PR #11) settles all 8 packed global visits in 3 batched launches instead of 24 per-visit launches (`2.86×` / `-567 µs/step`, bit-identical).
 
 ---
 
