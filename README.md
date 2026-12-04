@@ -8,38 +8,40 @@ An SGLang serving recipe for [`thinkingmachines/Inkling-2-Mini`](https://hugging
 
 ---
 
-## Verified Results on RTX PRO 6000 Blackwell Max-Q (96 GiB, 300 W)
+## Verified Results on RTX PRO 6000 Blackwell Max-Q (96 GiB)
 
-Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, 300 W power cap, driver `620.73.04`, x86_64) running the default `KV_CACHE_MODE=mxfp8` recipe (`kv8m` global KV, `SWA_KV_FP8=1`, `DROP_DUP_WEIGHTS=1`, `INKLING_MOEFUSE=swiglu`, `HICACHE_SIZE=0`, `MEM_FRACTION=0.76` shared GPU) with [`bench/ab_compare.py`](bench/ab_compare.py):
+Tested live on **NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition** (`sm_120`, driver `620.73.04`, x86_64) running the default `KV_CACHE_MODE=mxfp8` recipe (`kv8m` global KV, `SWA_KV_FP8=1`, `DROP_DUP_WEIGHTS=1`, `INKLING_MOEFUSE=swiglu`, `HICACHE_SIZE=0`, `MEM_FRACTION=0.76` shared GPU, 300 W cap) vs the original unmodified stock DSpark serving baseline (`1eb24da`, pinned SGLang image, zero overlays, 280 W cap) with [`bench/ab_compare.py`](bench/ab_compare.py):
 
-- **KV Capacity (`MEM_FRACTION=0.76` shared GPU):** **`1,930,496` global KV tokens** (`~2.5M+` dedicated @ `0.86`; `3.03M` w/ `HICACHE_SIZE=24`) + **`96,512` MXFP8 SWA tokens** + **`20,864` draft ring tokens** (`0.40 GiB` @ `c8`), with **`+3.29 GiB`** bit-exact VRAM reclaimed via `DROP_DUP_WEIGHTS=1`.
+### Serving & Multi-Agent Throughput / TTFT vs Stock Baseline
 
-### Serving & Multi-Agent Throughput / TTFT
+| Workload | Stock Baseline (Original DSpark) | `KV_CACHE_MODE=mxfp8` *(Default)* | TTFT | Improvement vs Stock |
+|---|---:|---:|---:|---:|
+| **Global KV Capacity** | `524,288 tok` | **`1,930,496 tok`** (`~2.5M+` @ `0.86`; `3.03M` w/ `HICACHE=24`) | — | **3.68×** (**5.77×** w/ `HICACHE=24`) |
+| **Target SWA KV** | `52,352 tok` (`8.00 GiB`) | **`96,512 tok`** (`7.60 GiB` MXFP8) | — | **1.84×** |
+| **Draft KV Pool** | `2.40 GiB` | **`0.40 GiB`** (`20,864` tok ring @ `c8`) | — | **-2.00 GiB (-83.3%)** |
+| **c1 Open-Ended Prose (`T=0.7`, 512 tok)** | — | **`246.8 tok/s`** (`274.7` peak) | **`40.4 ms`** | — |
+| **c1 Code (`T=0`, 256 tok)** | `236.9 tok/s` (`263.1` peak, `43 ms`) | **`371.1 tok/s`** (`433.7` peak) | **`39.5 ms`** | **+56.6% (1.57×; 1.65× peak)** |
+| **c1 Reasoning (`T=0.8`, 256 tok)** | `318.0 tok/s` (`324.0` peak, `52 ms`) | **`544.0 tok/s`** (`584.3` peak) | **`40.4 ms`** | **+71.1% (1.71×; 1.80× peak)** |
+| **c1 Sustained Prose (`T=0.7`, 1024 tok)** | — | **`256.0 tok/s`** | **`41.4 ms`** | — |
+| **c1 Sustained Code (`T=0`, 1024 tok)** | — | **`366.6 tok/s`** | **`42.0 ms`** | — |
+| **c1 ~10K Cold Prefill** | `14,111 tok/s` (`0.718 s`) | **`25,160 tok/s`** | **`0.403 s`** | **+78.3% (1.78×, -315 ms)** |
+| **c1 Decode After 10K** | `249.8 tok/s` | **`331.2 tok/s`** (`345.5` peak) | — | **+32.6% (1.33×)** |
+| **c4 Concurrent (`T=0`, 4×256)** | `556.9 agg tok/s` (`1.839 s`) | **`751.2 agg tok/s`** (`225.3` per-req) | **`76.6 ms`** | **+34.9% (1.35×, -476 ms)** |
+| **c8 Concurrent (`T=0`, 8×256)** | — | **`1,045.4 agg tok/s`** (`143.6` per-req) | **`109.5 ms`** | — |
+| **Warm `31.8K` Prefix Multi-Turn (`c1`, `31,744` cached)** | — | **`553.2 tok/s`** (`581.6` peak) | **`94.6 ms`** (`60.4 ms` best) | **14.4–22.6× TTFT** vs `1.364 s` cold |
+| **Warm `31.8K` Prefix Concurrent (`c4`, `31,744` cached)** | — | **`744.6 agg tok/s`** (`322.3` per-req) | **`216.4 ms`** | — |
+| **`16.0K` Code Edit (`T=0`, 512 tok)** | — | **`24,416 tok/s`** prefill / **`424.6 tok/s`** dec | **`0.656 s`** | — |
 
-| Workload | Throughput | TTFT |
-|---|---:|---:|
-| **c1 Open-Ended Prose (`T=0.7`, 512 tok)** | **`246.8 tok/s`** (`274.7` peak) | **`40.4 ms`** |
-| **c1 Code (`T=0`, 256 tok)** | **`371.1 tok/s`** (`433.7` peak) | **`39.5 ms`** |
-| **c1 Reasoning (`T=0.8`, 256 tok)** | **`544.0 tok/s`** (`584.3` peak) | **`40.4 ms`** |
-| **c1 Sustained Prose (`T=0.7`, 1024 tok)** | **`256.0 tok/s`** | **`41.4 ms`** |
-| **c1 Sustained Code (`T=0`, 1024 tok)** | **`366.6 tok/s`** | **`42.0 ms`** |
-| **c1 ~10K Cold Prefill + Decode (`T=0`, 256 tok)** | **`25,160 tok/s`** prefill / **`331.2 tok/s`** dec | **`0.403 s`** |
-| **c4 Concurrent (`T=0`, 4×256)** | **`751.2 agg tok/s`** (`225.3 tok/s` per-req) | **`76.6 ms`** |
-| **c8 Concurrent (`T=0`, 8×256)** | **`1,045.4 agg tok/s`** (`143.6 tok/s` per-req) | **`109.5 ms`** |
-| **Warm `31.8K` Prefix Multi-Turn (`c1`, `31,744` cached)** | **`553.2 tok/s`** (`581.6` peak) | **`94.6 ms`** (`60.4 ms` best) |
-| **Warm `31.8K` Prefix Concurrent (`c4`, `31,744` cached)** | **`744.6 agg tok/s`** (`322.3 tok/s` per-req) | **`216.4 ms`** |
-| **`16.0K` Code Edit (`T=0`, 512 tok)** | **`24,416 tok/s`** prefill / **`424.6 tok/s`** dec | **`0.656 s`** |
+### Long-Context Cold Prefill & Decode vs Stock Baseline
 
-### Long-Context Cold Prefill & Decode
-
-| Prompt | Prefill Throughput | TTFT | Decode Throughput |
-|---:|---:|---:|---:|
-| **14.7K** | **`25,495 tok/s`** | **`0.575 s`** | **`360.6 tok/s`** |
-| **29.3K** | **`24,894 tok/s`** | **`1.175 s`** | **`427.6 tok/s`** |
-| **58.5K** | **`22,482 tok/s`** | **`2.600 s`** | **`360.9 tok/s`** |
-| **116.9K** | **`18,615 tok/s`** | **`6.278 s`** | **`313.2 tok/s`** |
-| **239.5K** | **`13,549 tok/s`** | **`17.677 s`** | **`278.8 tok/s`** |
-| **238K Needle (`ALPHA-9103-9472` — PASS)** | **`13,577 tok/s`** | **`17.533 s`** | **`302.3 tok/s`** |
+| Prompt | Stock Baseline (`1eb24da`) | `KV_CACHE_MODE=mxfp8` *(Default)* | Decode Throughput | Prefill Improvement vs Stock |
+|---:|---:|---:|---:|---:|
+| **14.7K** | `1.041 s` (`14,084 tok/s`) | **`0.575 s` (`25,495 tok/s`)** | **`360.6 tok/s`** | **1.81× (+81.0%, -0.47 s)** |
+| **29.3K** | `2.201 s` (`13,294 tok/s`) | **`1.175 s` (`24,894 tok/s`)** | **`427.6 tok/s`** | **1.87× (+87.3%, -1.03 s)** |
+| **58.5K** | `4.921 s` (`11,880 tok/s`) | **`2.600 s` (`22,482 tok/s`)** | **`360.9 tok/s`** | **1.89× (+89.2%, -2.32 s)** |
+| **116.9K** | `12.121 s` (`9,641 tok/s`) | **`6.278 s` (`18,615 tok/s`)** | **`313.2 tok/s`** | **1.93× (+93.1%, -5.84 s)** |
+| **239.5K** | `35.985 s` (`6,656 tok/s`) | **`17.677 s` (`13,549 tok/s`)** | **`278.8 tok/s`** | **2.04× (+103.6%, -18.31 s)** |
+| **238K Needle (`ALPHA-9103-9472` — PASS)** | — | **`17.533 s` (`13,577 tok/s`)** | **`302.3 tok/s`** | **Verbatim recall PASS** |
 
 ### KV Cache Quality & Ablation vs Pure BF16 Reference (`bench/kv_quality_bench.py`)
 
