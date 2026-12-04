@@ -64,7 +64,7 @@ Compared to the 96 GiB / 188-SM RTX PRO 6000 (`main`), running Inkling-2-Mini at
    - **Prefill CUDA graphs OFF by default** (`PREFILL_CUDA_GRAPHS=0` -> `--cuda-graph-backend-prefill disabled`), reclaiming **`7.64 GiB`** while keeping **decode/verify CUDA graphs FULL ON** and **all SM120 prefill CUDA kernels active** eagerly.
    - **Default `KV_CACHE_MODE=mxfp8` (32 GiB KV-Max Stack)**:
      - **`DROP_DUP_WEIGHTS=1` (`+3.29 GiB` bit-exact)**: frees duplicate raw BF16 weights (`qkvr`, `wo_ud`, `lm_head`, `-2.13 GiB` net via `pico12`) and raw `scodes` expert scale tables (`-1.16 GiB` via compact escape tables). Keeping `pico12` + `scodes` ON now **both accelerates decode AND saves `3.29 GiB`** vs raw weights.
-     - **`KV12S_FORMAT=kv8m` (`16,904 B/tok`) + `SWA_KV_FP8=1` (`84,480 B/tok`)**: per-32 UE8M0 MXFP8 global and page-major SWA KV (`1.47×` denser than `kv12s` / `1.94×` denser than BF16, zero overflow/fallback arenas), raising `balanced` GPU KV capacity from `74.2K` to **`~260K+` packed global tokens** (full 256K `CONTEXT_LENGTH=262144` & `MAX_RUNNING_REQUESTS=4` inside 32 GiB with **all** speed overlays active).
+     - **`KV12S_FORMAT=kv8m` (`16,904 B/tok`) + `SWA_KV_FP8=1` (`84,480 B/tok`)**: per-32 UE8M0 MXFP8 global and page-major SWA KV (`1.47×` denser than `kv12s` / `1.94×` denser than BF16, zero overflow/fallback arenas), raising `balanced` GPU KV capacity from `74.2K` to **`~260K+` packed global tokens** (full 256K `CONTEXT_LENGTH=262144` with safe default `MAX_RUNNING_REQUESTS=2` inside 32 GiB and **all** speed overlays active).
      - **`INKLING_MOEFUSE=swiglu` default**: deterministic FP32 MoE combine (`max |dLP| = 0.000000`), eliminating BF16 `atomicAdd` run-to-run prefill variance and long-context `<think>` repetition loops.
      - **Opt-in `KV_CACHE_MODE=kv8k4v`** (`K=MXFP8`, `V=Asym-INT4`, `13,576 B/tok`): pushes GPU KV to **`~315K+` global tokens** with all speed overlays ON.
      - **Opt-in `HICACHE_SIZE=32` (GB, disabled by default `0`)**: pinned Host-DDR5 HiCache offload over async PCIe DMA (`--ulimit memlock=-1`) for **1M+ total KV tokens** on 32 GiB hosts with 64+ GB system RAM.
@@ -261,7 +261,7 @@ See the [Quickstart (RTX PRO 4500 Blackwell)](#quickstart-rtx-pro-4500-blackwell
 
 | Env Var | Default | Notes |
 |---|---:|---|
-| `KV_CACHE_MODE` | `mxfp8` | KV preset: `mxfp8` (`kv8m` + `SWA_KV_FP8=1` + `DROP_DUP_WEIGHTS=1`, full 256K ctx + `c4`), `bf16` (exact verified **SM120 v4** lossless `kv12s` + BF16 SWA), or `kv8k4v` (opt-in K=MXFP8 / V=INT4 max capacity) |
+| `KV_CACHE_MODE` | `mxfp8` | KV preset: `mxfp8` (`kv8m` + `SWA_KV_FP8=1` + `DROP_DUP_WEIGHTS=1`, full 256K ctx + `c2` default), `bf16` (exact verified **SM120 v4** lossless `kv12s` + BF16 SWA), or `kv8k4v` (opt-in K=MXFP8 / V=INT4 max capacity) |
 | `VRAM_MODE` | `balanced` | `balanced` (all speed overlays ON), `long_ctx` (drops `mx8dense` in `mxfp8`; drops dense `pico12` + `mx8dense` in `bf16`), or `max_ctx` |
 | `DROP_DUP_WEIGHTS` | `1` (`mxfp8`) / `0` (`bf16`) | Bit-exact removal of duplicate raw BF16 (`qkvr`/`wo_ud`/`lm_head`) & raw `scodes` scales (**+3.29 GiB** VRAM reclaimed) |
 | `SWA_KV_FP8` | `1` (`mxfp8`) / `0` (`bf16`) | Page-major per-32 UE8M0 MXFP8 target SWA KV (`84,480 B/tok` vs `163,840 B/tok` BF16 = **1.94×** smaller) |
@@ -270,7 +270,7 @@ See the [Quickstart (RTX PRO 4500 Blackwell)](#quickstart-rtx-pro-4500-blackwell
 | `MODEL_DIR` | `~/models/Inkling-2-Mini` | Target checkpoint path |
 | `DFLASH2_DIR` | `~/models/Inkling-2-Mini-DFlash2` | DFlash2 drafter path |
 | `CACHE_DIR` | `~/.cache/inkling2-mini` | Persistent JIT cache for compiled `sm_120` extensions |
-| `MAX_RUNNING_REQUESTS` | `4` (`mxfp8`) / `2` (`bf16`) | `4` concurrent requests (~0.22 GiB draft KV ring + `8` tail snapshots) in `mxfp8`/`kv8k4v`; `2` (~0.14 GiB) in `bf16`/`v4` |
+| `MAX_RUNNING_REQUESTS` | `2` | `2` concurrent requests (~0.14 GiB draft KV ring + `4` tail snapshots) across all modes for safe 32 GiB VRAM headroom (override e.g. `4` if VRAM permits) |
 | `MAX_TOTAL_TOKENS` | `""` | Empty auto-fills from `MEM_FRACTION` to prevent 32 GiB startup OOM |
 | `MEM_FRACTION` | `0.87` (`mxfp8`) / `0.88` (`bf16`) | Verified live on `31.37 GiB` usable ECC VRAM with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (`245,888` global KV, `2,338 MiB` free @ ready, zero OOMs through `239.5K`) |
 | `CONTEXT_LENGTH` | `262144` (`mxfp8`) / `131072` (`bf16`) | Full 256K native context in `mxfp8`/`kv8k4v` (zero extra `PrefixScratch` VRAM vs 131K) |
@@ -314,7 +314,7 @@ See the [Quickstart (RTX PRO 4500 Blackwell)](#quickstart-rtx-pro-4500-blackwell
 | `INKLING_CERT_HEAD=1`, `INKLING_CERT_WIDE=1` | Certified 6-bit LM-head pre-screen with parallel prefetch + `MR=2` |
 | `INKLING_VATTN=1` | Compact split-KV verify attention + Warp-0 SMEM `combine_gate_sink` + single-launch paired global `k_dynamic`/`v_dynamic` proj |
 | `INKLING_DFLASH_BYTES=mx8,mx8w,hot8` (`W8GEMV_SM120=1`) | SM120 zero-shuffle split-K MXFP8 (`sk<=4` on 82 SMs) across all 30/30 drafter linears + 64K FP8 hot-vocab head |
-| `INKLING_DFLASH_PREFIX_TAIL=2048` + `SNAPSHOTS=8` + `DEFER=1` | Prevents empty-ring acceptance drops after prefix-cache hits across 4 concurrent requests + skips overwritten intermediate draft-KV-ring prefill chunks |
+| `INKLING_DFLASH_PREFIX_TAIL=2048` + `SNAPSHOTS=4` + `DEFER=1` | Prevents empty-ring acceptance drops after prefix-cache hits across 2 concurrent requests + skips overwritten intermediate draft-KV-ring prefill chunks |
 | `INKLING_DFLASH_PCOPY=12` (`MIN_CTX=8192`) | Prompt-copy n-gram drafts for long-context quoting |
 | `INKLING_PROMPT_TOUCH=1` | Fixes SGLang #53149 SWA prompt-checkpoint LRU eviction in multi-turn agent loops |
 | `INKLING_RSFIX=1` | Fixes FP32 rounding edge cases in sampled block verification and selector walks |

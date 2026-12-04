@@ -30,7 +30,7 @@ GPU_DEVICE="${GPU_DEVICE:-all}"
 # KV cache mode preset (individual env vars below still override any preset field):
 #   mxfp8  (default)  — MXFP8 KV stack: kv8m global (16,904 B/tok) + MXFP8 SWA (84,480 B/tok) +
 #                       DROP_DUP_WEIGHTS=1 (+3.29 GiB bit-exact) + INKLING_MOEFUSE=swiglu (deterministic FP32 combine) +
-#                       full 256K context & 4 concurrent requests inside 32 GiB with ALL SM120 speed overlays ON
+#                       full 256K context & 2 concurrent requests inside 32 GiB with ALL SM120 speed overlays ON
 #   bf16   (SM120 v4) — lossless BF16-exact KV stack: kv12s global (24,864 B/tok) + BF16 SWA (163,840 B/tok) +
 #                       DROP_DUP_WEIGHTS=0 + INKLING_MOEFUSE=all (exact verified RTX PRO 4500 SM120 v4 recipe)
 #   kv8k4v (opt-in)   — ultra-capacity asymmetric K=MXFP8 / V=INT4 global (13,576 B/tok) + MXFP8 SWA + DROP_DUP_WEIGHTS=1
@@ -39,7 +39,7 @@ KV_CACHE_MODE="${KV_CACHE_MODE:-mxfp8}"
 case "$KV_CACHE_MODE" in
   mxfp8)
     _DEF_KV_FMT="kv8m"; _DEF_SWA_FP8="1"; _DEF_DROP_DUP="1"; _DEF_MOEFUSE="swiglu"
-    _DEF_OVERFLOW=""; _DEF_FALLBACK=""; _DEF_CONTEXT_LEN="262144"; _DEF_MAX_REQS="4"; _DEF_MEM_FRAC="0.87"
+    _DEF_OVERFLOW=""; _DEF_FALLBACK=""; _DEF_CONTEXT_LEN="262144"; _DEF_MAX_REQS="2"; _DEF_MEM_FRAC="0.87"
     ;;
   bf16|v4)
     _DEF_KV_FMT="kv12s"; _DEF_SWA_FP8="0"; _DEF_DROP_DUP="0"; _DEF_MOEFUSE="all"
@@ -47,7 +47,7 @@ case "$KV_CACHE_MODE" in
     ;;
   kv8k4v)
     _DEF_KV_FMT="kv8k4v"; _DEF_SWA_FP8="1"; _DEF_DROP_DUP="1"; _DEF_MOEFUSE="swiglu"
-    _DEF_OVERFLOW=""; _DEF_FALLBACK=""; _DEF_CONTEXT_LEN="262144"; _DEF_MAX_REQS="4"; _DEF_MEM_FRAC="0.87"
+    _DEF_OVERFLOW=""; _DEF_FALLBACK=""; _DEF_CONTEXT_LEN="262144"; _DEF_MAX_REQS="2"; _DEF_MEM_FRAC="0.87"
     ;;
   *)
     echo "Unknown KV_CACHE_MODE: $KV_CACHE_MODE (expected: mxfp8, bf16, or kv8k4v)" >&2; exit 1
@@ -60,7 +60,7 @@ esac
 #         net vs raw weights when DROP_DUP_WEIGHTS=1!), verified live at 245,888 global + 12,288 SWA + 11,648 draft
 #         tokens with ZERO OOMs through 239.5K cold prefill & 238K needle inside 32 GiB.
 #       * VRAM_MODE=long_ctx: keeps pico12 + scodes ON (-3.29 GiB) and drops only mx8dense (-0.63 GiB) for ~+30K KV.
-#       * VRAM_MODE=max_ctx: drops mx8dense (-0.63 GiB) and defaults MAX_RUNNING_REQUESTS=2 for peak single-req KV.
+#       * VRAM_MODE=max_ctx: drops mx8dense (-0.63 GiB) for peak single-req KV (default MAX_RUNNING_REQUESTS=2).
 #   - With KV_CACHE_MODE=bf16 (SM120 v4, DROP_DUP_WEIGHTS=0, MEM_FRACTION=0.88):
 #       * VRAM_MODE=balanced: all overlays ON (74,240 packed global KV, verified live).
 #       * VRAM_MODE=long_ctx: drops dense pico12 & mx8dense (126,208 packed global KV, verified live).
@@ -71,10 +71,7 @@ PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"  
 MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-}"  # empty = auto-sized by SGLang to exact MEM_FRACTION budget (avoids 32 GiB startup OOM)
 CONTEXT_LENGTH="${CONTEXT_LENGTH:-$_DEF_CONTEXT_LEN}"  # 262144 in mxfp8/kv8k4v (0 extra scratch VRAM vs 131072); 131072 in bf16/v4
 SWA_RATIO="${SWA_RATIO:-0.05}"            # proportional SWA pool (~13K+ MXFP8 SWA in mxfp8; ~4K-6K BF16 SWA in bf16)
-if [[ "$VRAM_MODE" == "max_ctx" && -z "${MAX_RUNNING_REQUESTS:-}" ]]; then
-  _DEF_MAX_REQS="2"
-fi
-MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-$_DEF_MAX_REQS}"  # 4 in mxfp8/kv8k4v (~0.22 GiB draft ring); 2 in bf16/v4 (~0.14 GiB)
+MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-$_DEF_MAX_REQS}"  # 2 concurrent requests across all modes (~0.14 GiB draft ring; avoids 32 GiB OOM)
 MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-128}"
 # 5248 = 41 * 128 is the exact 82-SM wave multiple (41 * 2 = 82):
 #   - global prefill_fwd_mx (BM=64): 1,968 CTAs = exact 24.0 waves
@@ -127,7 +124,7 @@ INKLING_WIDE_MIN_M_KIND="${INKLING_WIDE_MIN_M_KIND:-qkvr=1}"
 INKLING_WIDE_MAX_M_KIND="${INKLING_WIDE_MAX_M_KIND:-qkvr=96,wo=32,head=128}"  # 82-SM swept: cuBLAS beats full wide head above M=64 (clamped 128 for CERT_WIDE)
 INKLING_WIDE_NARROW="${INKLING_WIDE_NARROW:-1}"
 INKLING_DFLASH_PCOPY_MIN_CTX="${INKLING_DFLASH_PCOPY_MIN_CTX:-8192}"
-INKLING_DFLASH_TAIL_SNAPSHOTS="${INKLING_DFLASH_TAIL_SNAPSHOTS:-8}"  # 2x prefix-tail snapshots for 4 concurrent requests
+INKLING_DFLASH_TAIL_SNAPSHOTS="${INKLING_DFLASH_TAIL_SNAPSHOTS:-4}"  # 2x prefix-tail snapshots for 2 concurrent requests (40 MiB each)
 INKLING_DFLASH_HOT_N="${INKLING_DFLASH_HOT_N:-65536}"
 DFCAP="${DFCAP:-}"
 INKLING_NOEXP="${INKLING_NOEXP:-0}"
