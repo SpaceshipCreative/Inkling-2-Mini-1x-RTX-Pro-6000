@@ -92,9 +92,14 @@ class MXFP8SWALayer:
         )
 
 
-def _choose_swa_splits(batch, heads_k, window_left, device):
-    """Choose split count for SWA decode/verify (<= 16 so combine_gate_sink uses unrolled fast path)."""
-    max_keys = max(128, int(window_left) + 64)
+def _choose_swa_splits(batch, heads_k, window_left, device, qlen=8):
+    """Choose split count for SWA decode/verify.
+
+    For low batch (B <= 2, work <= 16), capping at 16 splits leaves SMs idle and forces 3 tiles/CTA
+    across a 1024-key (33-34 tile) window; allowing 17-18 splits drops work to <= 2 tiles/CTA
+    while staying well inside 1 SM wave on RTX PRO 6000 (188 SMs).
+    """
+    max_keys = max(128, int(window_left) + max(8, int(qlen)))
     tiles = (max_keys + 31) // 32
     idx = device.index if getattr(device, "index", None) is not None else torch.cuda.current_device()
     sms = _SM_COUNTS.get(idx)
@@ -102,7 +107,10 @@ def _choose_swa_splits(batch, heads_k, window_left, device):
         sms = int(torch.cuda.get_device_properties(idx).multi_processor_count)
         _SM_COUNTS[idx] = sms
     work = max(1, batch * heads_k)
-    want = max(1, min(16, (sms * 2 + work - 1) // work, tiles))
+    # 2 tiles/CTA needs ceil(tiles / 2) splits (17 for 33-34 tiles); use it when work * cap <= 2 * sms.
+    two_tile_splits = (tiles + 1) // 2
+    cap = two_tile_splits if (work <= 16 and work * two_tile_splits <= sms * 2) else 16
+    want = max(1, min(cap, (sms * 2 + work - 1) // work, tiles))
     return want
 
 
@@ -115,7 +123,7 @@ def partials(layer, q, page_table, seqused_k, rel_bias, softmax_scale, *,
     ragged = cu_q is not None
     qlen = int(qmax) if ragged else (tokens // batch)
     extent = int(proj.shape[1]) if proj is not None else int(rel_bias.shape[-1])
-    splits = _choose_swa_splits(batch, layer.heads, window_size_left, q.device)
+    splits = _choose_swa_splits(batch, layer.heads, window_size_left, q.device, qlen=qlen)
     o_partial = torch.empty((splits, tokens, 1, heads_q, DIM), dtype=torch.float32, device=q.device)
     m_partial = torch.empty((splits, tokens, 1, heads_q), dtype=torch.float32, device=q.device)
     l_partial = torch.empty((splits, tokens, 1, heads_q), dtype=torch.float32, device=q.device)

@@ -63,15 +63,15 @@ __global__ void __launch_bounds__(kThreads) k_screen_wide(
   const int m16 = (M + 15) / 16;
   const bool live_tile = nt < V / 8;
   const uint8_t* qw = q + (size_t)(live_tile ? nt : 0) * kSteps * kTileBytes;
-  const float2 r2 = live_tile ? __ldg(reinterpret_cast<const float2*>(radius + n)) : make_float2(0.f, 0.f);
-  const float r0 = r2.x, r1 = r2.y;
 
   auto issue_x = [&](int step) {
     auto* dst = work + (step % Stages) * kStage;
     if (step < kSteps) {
       for (int c = threadIdx.x; c < m16 * 16 * 8; c += kThreads) {
         const int row = c / 8, ch = c % 8;
-        copy_x(dst + row * kRowBytes + (ch ^ ((row & 1) << 2)) * 16,
+        // Swizzle bit 0 (ch ^ (row & 1)) so quarter-warp LDS.128 across g=2k and g=2k+1
+        // covers all 8 16-byte chunks (32 banks) with zero bank conflicts.
+        copy_x(dst + row * kRowBytes + (ch ^ (row & 1)) * 16,
                x + (size_t)(row < M ? row : 0) * kK + step * kStep + ch * 8, row < M);
       }
     }
@@ -101,25 +101,31 @@ __global__ void __launch_bounds__(kThreads) k_screen_wide(
 #pragma unroll
         for (int p = 0; p < 8; ++p) b[p] = six_pair(p < 4 ? nib.x : nib.y, high, p);
         // nib/high are now dead -> prefetch step + 1 weights reusing the same registers across the MMA loop!
+        // On the final step, reuse nib to prefetch radius[n..n+1] so it overlaps with the final MMAs & sync!
         if (step + 1 < kSteps) {
           const uint8_t* next_base = qw + (step + 1) * kTileBytes;
           nib = dsk::ldg_stream64(next_base + 8 * lane);
           high = dsk::ldg_stream32(next_base + 256 + 4 * lane);
+        } else {
+          nib = __ldg(reinterpret_cast<const uint2*>(radius + n));
         }
         const uint8_t* xb = work + (step % Stages) * kStage;
-        const int off = ((2 * t) ^ ((g & 1) << 2)) * 16;
+        const int off0 = ((2 * t) ^ (g & 1)) * 16;
+        const int off1 = off0 ^ 16;  // == ((2 * t + 1) ^ (g & 1)) * 16
 #pragma unroll
         for (int j = 0; j < MR; ++j) {
           if (j >= m16) break;
-          const auto* a = reinterpret_cast<const uint4*>(xb + (j * 16 + g) * kRowBytes + off);
-          const auto* a2 = reinterpret_cast<const uint4*>(xb + (j * 16 + g + 8) * kRowBytes + off);
+          const uint8_t* row0 = xb + (j * 16 + g) * kRowBytes;
+          const uint8_t* row2 = xb + (j * 16 + g + 8) * kRowBytes;
           {
-            const uint4 a0 = a[0], a20 = a2[0];
+            const uint4 a0 = *reinterpret_cast<const uint4*>(row0 + off0);
+            const uint4 a20 = *reinterpret_cast<const uint4*>(row2 + off0);
             dsk::mma_bf16(partial[j], a0.x, a20.x, a0.y, a20.y, b[0], b[1]);
             dsk::mma_bf16(partial[j], a0.z, a20.z, a0.w, a20.w, b[2], b[3]);
           }
           {
-            const uint4 a1 = a[1], a21 = a2[1];
+            const uint4 a1 = *reinterpret_cast<const uint4*>(row0 + off1);
+            const uint4 a21 = *reinterpret_cast<const uint4*>(row2 + off1);
             dsk::mma_bf16(partial[j], a1.x, a21.x, a1.y, a21.y, b[4], b[5]);
             dsk::mma_bf16(partial[j], a1.z, a21.z, a1.w, a21.w, b[6], b[7]);
           }
@@ -138,6 +144,9 @@ __global__ void __launch_bounds__(kThreads) k_screen_wide(
   __syncthreads();
 
   // Reuse the activation storage for maxima. Four lanes handle an n8 row.
+  // radius[n..n+1] was prefetched into nib during the final K-step (0 extra regs across K-loop, 0 epilogue stall!).
+  const float r0 = live_tile ? __uint_as_float(nib.x) : 0.f;
+  const float r1 = live_tile ? __uint_as_float(nib.y) : 0.f;
   auto* lo8 = reinterpret_cast<float*>(work);
   auto* hi8 = lo8 + kWarps * MR * 16;
   auto epilogue = [&](int row, float s0, float s1) {

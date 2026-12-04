@@ -35,7 +35,16 @@ constexpr int kTCols = 16 + kBN; // staged bias columns a warp tile (79 used, +1
 constexpr int kTStride = 88;     // BF16 elements a staged row (bank-conflict check: <= 2-way)
 constexpr float kLog2e = 1.4426950408889634f;
 constexpr float kLn2 = 0.6931471805599453094f;
-constexpr int tstage_bytes(int warps) { return (warps == 8) ? 0 : (warps * 16 * kTStride * 2); }
+constexpr int kSwaFp8TileBytes = kBN * kD;          // 8,192 B raw FP8 for one 64x128 tile
+constexpr int kSwaSfTileBytes = kBN * 4;            // 256 B UE8M0 scales (4 bytes/row)
+constexpr int tstage_bytes(int warps, bool swa_fp8 = false) {
+  if (swa_fp8) {
+    // kW==8: K+V FP8 staging (16 KB) + K+V scales (512 B) -> 1-barrier double-buffered BF16 sK[2]/sV[2]
+    // kW==4: single shared FP8 staging (8 KB) + scales (256 B) -> 2 CTAs/SM (41.25 KB total SMEM/CTA)
+    return (warps == 8) ? (2 * kSwaFp8TileBytes + 2 * kSwaSfTileBytes) : (kSwaFp8TileBytes + kSwaSfTileBytes);
+  }
+  return (warps == 8) ? 0 : (warps * 16 * kTStride * 2);
+}
 
 struct Params {
   const __nv_bfloat16* q;  // [T, H, 128]
@@ -93,6 +102,10 @@ __device__ __forceinline__ uint32_t smem_u32(const void* p) {
 __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src, bool valid) {
   const int n = valid ? 16 : 0;  // 0: zero-fill, nothing read
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(n) : "memory");
+}
+__device__ __forceinline__ void cp_async4(uint32_t dst, const void* src, bool valid) {
+  const int n = valid ? 4 : 0;  // 0: zero-fill, nothing read
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(dst), "l"(src), "r"(n) : "memory");
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 __device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
@@ -175,13 +188,14 @@ template <bool kLocal, bool kPacked, int kW, bool kPackedKV = false, bool kGate 
 __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
   constexpr int kThr = kW * 32;
   constexpr int kBMw = 16 * kW;
+  constexpr bool kSwaFP8 = (kLocal && kPackedKV);
   constexpr bool kDblBuf = (kW == 8);
-  constexpr bool kZeroSmemBias = (kW == 8);
+  constexpr bool kZeroSmemBias = (kW == 8 || kSwaFP8);
   constexpr int kBufs = kDblBuf ? 2 : 1;
   using namespace dev;
   __shared__ __align__(128) __nv_bfloat16 sK[kBufs][kBN * kD];
   __shared__ __align__(128) __nv_bfloat16 sV[kBufs][kBN * kD];
-  extern __shared__ __align__(16) __nv_bfloat16 sT[];  // kW==4: 4 * 16 * kTStride; kW==8: 0 bytes
+  extern __shared__ __align__(16) __nv_bfloat16 sT[];  // non-SWA kW==4: bias stage; kSwaFP8: compact FP8 + UE8M0 staging
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, qd = lane & 3;
@@ -299,7 +313,90 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
   const bool bias_odd0 = (bias_off0 & 1) != 0;
   const bool bias_odd1 = (bias_off1 & 1) != 0;
 
-  if constexpr (kDblBuf) {
+  // ---- compact MXFP8 SWA async staging (kSwaFP8): cp.async raw FP8 (8 KB) + UE8M0 scales (256 B) into
+  // dynamic SMEM, overlapping global loads with MMA, then thread-local bank-conflict-free unpack to BF16 sK/sV.
+  uint8_t* const sFp8_0 = kSwaFP8 ? reinterpret_cast<uint8_t*>(sT) : nullptr;
+  uint8_t* const sFp8_1 = (kSwaFP8 && kDblBuf) ? (sFp8_0 + kSwaFp8TileBytes) : sFp8_0;
+  uint32_t* const sSf_0 =
+      kSwaFP8 ? reinterpret_cast<uint32_t*>(sFp8_0 + (kDblBuf ? 2 : 1) * kSwaFp8TileBytes) : nullptr;
+  uint32_t* const sSf_1 = (kSwaFP8 && kDblBuf) ? (sSf_0 + kBN) : sSf_0;
+
+  auto cp_async_swa_fp8 = [&](uint8_t* dst_fp8, uint32_t* dst_sf, int nb, int kind) {
+    const int n0 = nb * kBN;
+    const int col = n0 / p.page_size;
+    const int page = col >= 0 && col < p.pt_cols ? p.page_table[pt_row + col] : -1;
+    const bool page_ok = page > 0 && page < p.num_pages;
+    const long long base_off = page_ok ? static_cast<long long>(page) * p.packed_stride : 0;
+    const int slot0 = n0 % p.page_size;
+    const int chunk16 = tid & 7;  // 8 threads/row x 16 B = 128 B/row (0 SMEM bank conflicts)
+    constexpr int kRowsPerPass = kThr / 8;
+#pragma unroll
+    for (int i = 0; i < kBN / kRowsPerPass; ++i) {
+      const int row = (tid >> 3) + i * kRowsPerPass;
+      const int j = n0 + row;
+      const bool ok = page_ok && j >= lo_key && j < sk;
+      const int slot = slot0 + row;
+      const long long el = (static_cast<long long>(kind * 128 + slot) * p.kv_heads + kvh) * kD + chunk16 * 16;
+      cp_async16(smem_u32(dst_fp8 + row * kD + chunk16 * 16), p.sm + base_off + (ok ? el : 0), ok);
+      if (chunk16 == 0) {
+        const long long sf_off = (static_cast<long long>(kind * 128 + slot) * p.kv_heads + kvh) * 4;
+        cp_async4(smem_u32(dst_sf + row), p.ex + base_off + (ok ? sf_off : 0), ok);
+      }
+    }
+  };
+
+  auto unpack_swa_fp8_smem = [&](__nv_bfloat16* dst_bf16, const uint8_t* src_fp8, const uint32_t* src_sf) {
+    const int chunk16 = tid & 7;
+    const int c0 = 2 * chunk16;
+    const int flip = chunk16 >> 2;  // 0 for chunk16<4, 1 for >=4 -> 0 bank conflicts on sts.128!
+    const int g32_shift = (chunk16 >> 1) * 8;
+    const int sf_lane = lane & ~7;
+    constexpr int kRowsPerPass = kThr / 8;
+#pragma unroll
+    for (int i = 0; i < kBN / kRowsPerPass; ++i) {
+      const int row = (tid >> 3) + i * kRowsPerPass;
+      const uint32_t sf_lane0 = (chunk16 == 0) ? src_sf[row] : 0u;
+      const uint32_t sf_row = __shfl_sync(0xffffffffu, sf_lane0, sf_lane);
+      const uint32_t sf_u8 = (sf_row >> g32_shift) & 0xFFu;
+      const float scale = (sf_u8 == 0u) ? 0.f : __uint_as_float(sf_u8 << 23);
+      const uint4 raw = *reinterpret_cast<const uint4*>(src_fp8 + row * kD + chunk16 * 16);
+      const uint4 b_lo = make_uint4(
+          decode2_e4m3_ue8m0(static_cast<uint16_t>(raw.x & 0xFFFFu), scale),
+          decode2_e4m3_ue8m0(static_cast<uint16_t>(raw.x >> 16), scale),
+          decode2_e4m3_ue8m0(static_cast<uint16_t>(raw.y & 0xFFFFu), scale),
+          decode2_e4m3_ue8m0(static_cast<uint16_t>(raw.y >> 16), scale));
+      const uint4 b_hi = make_uint4(
+          decode2_e4m3_ue8m0(static_cast<uint16_t>(raw.z & 0xFFFFu), scale),
+          decode2_e4m3_ue8m0(static_cast<uint16_t>(raw.z >> 16), scale),
+          decode2_e4m3_ue8m0(static_cast<uint16_t>(raw.w & 0xFFFFu), scale),
+          decode2_e4m3_ue8m0(static_cast<uint16_t>(raw.w >> 16), scale));
+      const int ca = c0 + flip;
+      const int cb = c0 + (flip ^ 1);
+      const int sw = row & 7;
+      *reinterpret_cast<uint4*>(dst_bf16 + row * kD + ((ca ^ sw) * 8)) = flip ? b_hi : b_lo;
+      *reinterpret_cast<uint4*>(dst_bf16 + row * kD + ((cb ^ sw) * 8)) = flip ? b_lo : b_hi;
+    }
+  };
+
+  if constexpr (kSwaFP8 && kDblBuf) {
+    if (nb_hi > nb_lo) {
+      cp_async_swa_fp8(sFp8_0, sSf_0, nb_hi - 1, 0);
+      cp_async_swa_fp8(sFp8_1, sSf_1, nb_hi - 1, 1);
+      cp_commit();
+      cp_wait_all();
+      unpack_swa_fp8_smem(sK[0], sFp8_0, sSf_0);
+      unpack_swa_fp8_smem(sV[0], sFp8_1, sSf_1);
+      __syncthreads();
+      if (nb_hi - 1 > nb_lo) {
+        cp_async_swa_fp8(sFp8_0, sSf_0, nb_hi - 2, 0);
+        cp_async_swa_fp8(sFp8_1, sSf_1, nb_hi - 2, 1);
+      }
+      cp_commit();
+    }
+  } else if constexpr (kSwaFP8) {
+    if (nb_hi > nb_lo) cp_async_swa_fp8(sFp8_0, sSf_0, nb_hi - 1, 0);
+    cp_commit();
+  } else if constexpr (kDblBuf) {
     if (nb_hi > nb_lo) {
       load_tile(sK[0], p.k, p.k_sp, p.k_ss, p.k_sh, nb_hi - 1, 0);
       load_tile(sV[0], p.v, p.v_sp, p.v_ss, p.v_sh, nb_hi - 1, 1);
@@ -316,17 +413,27 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
     const int nbuf = kDblBuf ? (buf ^ 1) : 0;
     __nv_bfloat16* curK = sK[buf];
     __nv_bfloat16* curV = sV[buf];
-    cp_wait_all();
-    __syncthreads();  // K(nb) (and V(nb) if kDblBuf) visible; every warp is done with previous buffer
-    if constexpr (kDblBuf) {
-      if (nb - 1 >= nb_lo) {
-        load_tile(sK[nbuf], p.k, p.k_sp, p.k_ss, p.k_sh, nb - 1, 0);
-        load_tile(sV[nbuf], p.v, p.v_sp, p.v_ss, p.v_sh, nb - 1, 1);
-      }
+    if constexpr (kSwaFP8 && kDblBuf) {
+      // sK[buf]/sV[buf] are already unpacked & synced; cp.async for (nb-1) is in flight into sFp8_0/1!
+    } else if constexpr (kSwaFP8) {
+      cp_wait_all();
+      unpack_swa_fp8_smem(sK[0], sFp8_0, sSf_0);
+      __syncthreads();  // K(nb) visible; every warp done with sFp8_0 (and sV[0] from nb+1)
+      cp_async_swa_fp8(sFp8_0, sSf_0, nb, 1);
       cp_commit();
     } else {
-      load_tile(sV[0], p.v, p.v_sp, p.v_ss, p.v_sh, nb, 1);
-      cp_commit();
+      cp_wait_all();
+      __syncthreads();  // K(nb) (and V(nb) if kDblBuf) visible; every warp is done with previous buffer
+      if constexpr (kDblBuf) {
+        if (nb - 1 >= nb_lo) {
+          load_tile(sK[nbuf], p.k, p.k_sp, p.k_ss, p.k_sh, nb - 1, 0);
+          load_tile(sV[nbuf], p.v, p.v_sp, p.v_ss, p.v_sh, nb - 1, 1);
+        }
+        cp_commit();
+      } else {
+        load_tile(sV[0], p.v, p.v_sp, p.v_ss, p.v_sh, nb, 1);
+        cp_commit();
+      }
     }
 
     // this warp's rows see keys [pw0 - wl, pw0 + 15]
@@ -547,10 +654,18 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
     }
 
     if constexpr (!kDblBuf) {
-      cp_wait_all();
-      __syncthreads();  // V(nb) visible; every warp is done with K(nb)
-      if (nb - 1 >= nb_lo) load_tile(sK[0], p.k, p.k_sp, p.k_ss, p.k_sh, nb - 1, 0);
-      cp_commit();
+      if constexpr (kSwaFP8) {
+        cp_wait_all();
+        unpack_swa_fp8_smem(sV[0], sFp8_0, sSf_0);
+        __syncthreads();  // V(nb) visible; every warp done with K(nb) and sFp8_0
+        if (nb - 1 >= nb_lo) cp_async_swa_fp8(sFp8_0, sSf_0, nb - 1, 0);
+        cp_commit();
+      } else {
+        cp_wait_all();
+        __syncthreads();  // V(nb) visible; every warp is done with K(nb)
+        if (nb - 1 >= nb_lo) load_tile(sK[0], p.k, p.k_sp, p.k_ss, p.k_sh, nb - 1, 0);
+        cp_commit();
+      }
     }
 
     if (active) {
@@ -580,6 +695,20 @@ __global__ void __launch_bounds__(kW * 32, 8 / kW) prefill_fwd(const Params p) {
           mma(o[2 * dp + 1], pa, v2, v3);
           v0 = nv0; v1 = nv1; v2 = nv2; v3 = nv3;
         }
+      }
+    }
+
+    if constexpr (kSwaFP8 && kDblBuf) {
+      if (nb - 1 >= nb_lo) {
+        cp_wait_all();
+        unpack_swa_fp8_smem(sK[nbuf], sFp8_0, sSf_0);
+        unpack_swa_fp8_smem(sV[nbuf], sFp8_1, sSf_1);
+        __syncthreads();  // sK[nbuf]/sV[nbuf] visible; all threads done with sFp8_0/1 & sK[buf]/sV[buf]
+        if (nb - 2 >= nb_lo) {
+          cp_async_swa_fp8(sFp8_0, sSf_0, nb - 2, 0);
+          cp_async_swa_fp8(sFp8_1, sSf_1, nb - 2, 1);
+        }
+        cp_commit();
       }
     }
   }

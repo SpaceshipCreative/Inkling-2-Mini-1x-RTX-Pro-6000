@@ -84,6 +84,14 @@ __device__ __forceinline__ void cp_async_wait() {
   asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 }
 
+__device__ __forceinline__ void ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+               : "r"(addr));
+}
+
 __device__ __forceinline__ void mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -412,14 +420,16 @@ __global__ void __launch_bounds__(512, 1) k_mix3_bm64_chunk(const Mix3ChunkParam
   pdl_wait();
   constexpr int kBM = 64;
   constexpr int kBN = 64;
-  constexpr int kLd = 72;  // 64 + 8 BF16 (16B aligned, 0 bank conflicts on sH/sW/sBuf)
+  constexpr int kLd = 72;        // 64 + 8 BF16 (16B aligned, 0 bank conflicts on sH/sW/sBuf)
+  constexpr int kSpStride = 36;  // 32 + 4 floats (16B aligned, eliminates 8-way bank conflicts on sSP)
+  constexpr int kBpStride = 12;  // 8 + 4 floats (16B aligned, eliminates 2-way bank conflicts on sBP)
 
   extern __shared__ char dyn_smem[];
   __nv_bfloat16* sH = reinterpret_cast<__nv_bfloat16*>(dyn_smem);              // 27,648 B
-  float* sSP = reinterpret_cast<float*>(sH + 3 * kBM * kLd);                  //  8,192 B
-  float* sSI = sSP + kBM * 32;                                                //  1,024 B
-  float* sBP = sSI + kBM * 4;                                                 //  2,048 B
-  float* sBI = sBP + kBM * 8;                                                 //  1,024 B
+  float* sSP = reinterpret_cast<float*>(sH + 3 * kBM * kLd);                  //  9,216 B
+  float* sSI = sSP + kBM * kSpStride;                                         //  1,024 B
+  float* sBP = sSI + kBM * 4;                                                 //  3,072 B
+  float* sBI = sBP + kBM * kBpStride;                                         //  1,024 B
   __nv_bfloat16* sBuf = reinterpret_cast<__nv_bfloat16*>(sBI + kBM * 4);      // 55,296 B (6 slots x 9,216 B)
 
   const int d_blk = blockIdx.x;
@@ -437,37 +447,55 @@ __global__ void __launch_bounds__(512, 1) k_mix3_bm64_chunk(const Mix3ChunkParam
   const int T = p.T;
   const int c_end = p.t0 + p.chunk_rows;
 
-  // 1. Reduce Part + P34 -> sH[3][64][72] ONCE per CTA.
+  // 1. Reduce Part + P34 -> sH[3][64][72] ONCE per CTA (float4 batched loads hide DRAM latency, exact add order).
   const size_t t_r = (size_t)T * kRank;
-  for (int idx = tid; idx < 3 * kBM * 32; idx += 512) {
-    const int m = idx >> 11;
-    const int rem = idx & 2047;
-    const int lr = rem >> 5;
-    const int lc = (rem & 31) * 2;
+  for (int idx = tid; idx < 3 * kBM * 16; idx += 512) {
+    const int m = idx >> 10;
+    const int rem = idx & 1023;
+    const int lr = rem >> 4;
+    const int lc = (rem & 15) * 4;
     const int gr = row0 + lr;
-    __nv_bfloat162 h2 = __floats2bfloat162_rn(0.f, 0.f);
+    uint2 h4 = make_uint2(0u, 0u);
     if (gr < c_end) {
       const float* pm = p.part + (size_t)(m * p.gv) * t_r + (size_t)gr * kRank + lc;
-      float2 acc = __ldg(reinterpret_cast<const float2*>(pm));
-      for (int g = 1; g < p.gv; ++g) {
-        float2 pg = __ldg(reinterpret_cast<const float2*>(pm + (size_t)g * t_r));
+      const float* qm = p.p34 + (size_t)(m * 2) * t_r + (size_t)gr * kRank + lc;
+      float4 q0 = __ldg(reinterpret_cast<const float4*>(qm));
+      float4 q1 = __ldg(reinterpret_cast<const float4*>(qm + t_r));
+      float4 acc = __ldg(reinterpret_cast<const float4*>(pm));
+      int g = 1;
+      for (; g + 3 < p.gv; g += 4) {
+        float4 p0 = __ldg(reinterpret_cast<const float4*>(pm + (size_t)g * t_r));
+        float4 p1 = __ldg(reinterpret_cast<const float4*>(pm + (size_t)(g + 1) * t_r));
+        float4 p2 = __ldg(reinterpret_cast<const float4*>(pm + (size_t)(g + 2) * t_r));
+        float4 p3 = __ldg(reinterpret_cast<const float4*>(pm + (size_t)(g + 3) * t_r));
+        acc.x = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(acc.x, p0.x), p1.x), p2.x), p3.x);
+        acc.y = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(acc.y, p0.y), p1.y), p2.y), p3.y);
+        acc.z = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(acc.z, p0.z), p1.z), p2.z), p3.z);
+        acc.w = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(acc.w, p0.w), p1.w), p2.w), p3.w);
+      }
+      for (; g < p.gv; ++g) {
+        float4 pg = __ldg(reinterpret_cast<const float4*>(pm + (size_t)g * t_r));
         acc.x = __fadd_rn(acc.x, pg.x);
         acc.y = __fadd_rn(acc.y, pg.y);
+        acc.z = __fadd_rn(acc.z, pg.z);
+        acc.w = __fadd_rn(acc.w, pg.w);
       }
-      const float* qm = p.p34 + (size_t)(m * 2) * t_r + (size_t)gr * kRank + lc;
-      float2 q0 = __ldg(reinterpret_cast<const float2*>(qm));
-      float2 q1 = __ldg(reinterpret_cast<const float2*>(qm + t_r));
       acc.x = __fadd_rn(__fadd_rn(acc.x, q0.x), q1.x);
       acc.y = __fadd_rn(__fadd_rn(acc.y, q0.y), q1.y);
-      h2 = __floats2bfloat162_rn(acc.x, acc.y);
+      acc.z = __fadd_rn(__fadd_rn(acc.z, q0.z), q1.z);
+      acc.w = __fadd_rn(__fadd_rn(acc.w, q0.w), q1.w);
+      __nv_bfloat162 b0 = __floats2bfloat162_rn(acc.x, acc.y);
+      __nv_bfloat162 b1 = __floats2bfloat162_rn(acc.z, acc.w);
+      h4.x = *reinterpret_cast<const uint32_t*>(&b0);
+      h4.y = *reinterpret_cast<const uint32_t*>(&b1);
     }
-    *reinterpret_cast<__nv_bfloat162*>(sH + (m * kBM + lr) * kLd + lc) = h2;
+    *reinterpret_cast<uint2*>(sH + (m * kBM + lr) * kLd + lc) = h4;
   }
 
-  // Hoist SP, SI, BP, BI ONCE per CTA into SMEM.
+  // Hoist SP, SI, BP, BI ONCE per CTA into SMEM (padded strides avoid bank conflicts across g_lane=0..7).
   for (int idx = tid; idx < kBM * 8; idx += 512) {
     const int lr = idx >> 3, c4 = (idx & 7) * 4, gr = row0 + lr;
-    *reinterpret_cast<float4*>(sSP + lr * 32 + c4) =
+    *reinterpret_cast<float4*>(sSP + lr * kSpStride + c4) =
         (gr < c_end) ? __ldg(reinterpret_cast<const float4*>(p.sp + (size_t)gr * 32 + c4)) : make_float4(0, 0, 0, 0);
   }
   if (tid < kBM) {
@@ -479,7 +507,7 @@ __global__ void __launch_bounds__(512, 1) k_mix3_bm64_chunk(const Mix3ChunkParam
   }
   if (tid < kBM * 2) {
     const int lr = tid >> 1, c4 = (tid & 1) * 4, gr = row0 + lr;
-    *reinterpret_cast<float4*>(sBP + lr * 8 + c4) =
+    *reinterpret_cast<float4*>(sBP + lr * kBpStride + c4) =
         (gr < c_end) ? __ldg(reinterpret_cast<const float4*>(p.bp + (size_t)gr * 8 + c4)) : make_float4(0, 0, 0, 0);
   }
   __syncthreads();
@@ -500,20 +528,29 @@ __global__ void __launch_bounds__(512, 1) k_mix3_bm64_chunk(const Mix3ChunkParam
 
   const int ct_start = d_blk * p.tiles_per_cta;
   const int ct_end = (ct_start + p.tiles_per_cta < 36) ? (ct_start + p.tiles_per_cta) : 36;
-  const int st_r0 = tid >> 4;
-  const int st_c = (tid & 15) * 4;
 
   for (int ct = ct_start; ct < ct_end; ++ct) {
     const int col0 = ct * kBN;
 
     // A. Burst cp.async load of all S[0..n_src-1] into slots 0..n_src-1 (<= 6).
+    // When n_src <= 4, overlap B[0..1] into free slots 4..5 right behind S so B loads hide under dest compute!
+    const bool b_overlapped = (p.n_src <= 4);
     for (int n = 0; n < p.n_src; ++n) {
       const __nv_bfloat16* sn = pick_src(n, p.s0, p.s1, p.s2, p.s3, p.s4, p.s5);
       cp_async_cg_16(sBuf + n * kSlotStride + ld_r * kLd + ld_c,
                      sn + (size_t)(ld_ok ? gr_ld : 0) * kD + col0 + ld_c, ld_ok);
     }
     cp_async_commit();
-    cp_async_wait<0>();
+    if (b_overlapped) {
+      cp_async_cg_16(sBuf + 4 * kSlotStride + ld_r * kLd + ld_c,
+                     p.b0 + (size_t)(ld_ok ? gr_ld : 0) * kD + col0 + ld_c, ld_ok);
+      cp_async_cg_16(sBuf + 5 * kSlotStride + ld_r * kLd + ld_c,
+                     p.b1 + (size_t)(ld_ok ? gr_ld : 0) * kD + col0 + ld_c, ld_ok);
+      cp_async_commit();
+      cp_async_wait<1>();
+    } else {
+      cp_async_wait<0>();
+    }
     __syncthreads();
 
     float dest[kNQS][2][4];
@@ -531,8 +568,8 @@ __global__ void __launch_bounds__(512, 1) k_mix3_bm64_chunk(const Mix3ChunkParam
       float2 b23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(sl + lr_b * kLd + w_col + 8));
 #pragma unroll
       for (int j = 0; j < kNQS; ++j) {
-        const float spa = sSP[lr_a * 32 + n * 4 + j];
-        const float spb = sSP[lr_b * 32 + n * 4 + j];
+        const float spa = sSP[lr_a * kSpStride + n * 4 + j];
+        const float spb = sSP[lr_b * kSpStride + n * 4 + j];
         dest[j][0][0] = fmaf(spa, a01.x, dest[j][0][0]);
         dest[j][0][1] = fmaf(spa, a01.y, dest[j][0][1]);
         dest[j][0][2] = fmaf(spa, a23.x, dest[j][0][2]);
@@ -555,25 +592,37 @@ __global__ void __launch_bounds__(512, 1) k_mix3_bm64_chunk(const Mix3ChunkParam
       dest[j][1][2] = __fmul_rn(dest[j][1][2], sib);
       dest[j][1][3] = __fmul_rn(dest[j][1][3], sib);
     }
-    __syncthreads();
 
-    // B. Burst cp.async load of B[0], B[1], Gain[0], Forget[0] together into slots 0..3.
-    cp_async_cg_16(sBuf + 0 * kSlotStride + ld_r * kLd + ld_c,
-                   p.b0 + (size_t)(ld_ok ? gr_ld : 0) * kD + col0 + ld_c, ld_ok);
-    cp_async_cg_16(sBuf + 1 * kSlotStride + ld_r * kLd + ld_c,
-                   p.b1 + (size_t)(ld_ok ? gr_ld : 0) * kD + col0 + ld_c, ld_ok);
-    cp_async_cg_16(sBuf + 2 * kSlotStride + ld_r * kLd + ld_c,
-                   p.gain + ((size_t)0 * kD + col0 + ld_r) * kRank + ld_c, true);
-    cp_async_cg_16(sBuf + 3 * kSlotStride + ld_r * kLd + ld_c,
-                   p.forget + ((size_t)0 * kD + col0 + ld_r) * kRank + ld_c, true);
-    cp_async_commit();
-    cp_async_wait<0>();
-    __syncthreads();
+    // B. Pipeline Gain[0], Forget[0] loads (slots 2..3) underneath msg compute from B[0], B[1]!
+    if (b_overlapped) {
+      cp_async_wait<0>();
+      __syncthreads();
+      cp_async_cg_16(sBuf + 2 * kSlotStride + ld_r * kLd + ld_c,
+                     p.gain + ((size_t)0 * kD + col0 + ld_r) * kRank + ld_c, true);
+      cp_async_cg_16(sBuf + 3 * kSlotStride + ld_r * kLd + ld_c,
+                     p.forget + ((size_t)0 * kD + col0 + ld_r) * kRank + ld_c, true);
+      cp_async_commit();
+    } else {
+      __syncthreads();
+      cp_async_cg_16(sBuf + 0 * kSlotStride + ld_r * kLd + ld_c,
+                     p.b0 + (size_t)(ld_ok ? gr_ld : 0) * kD + col0 + ld_c, ld_ok);
+      cp_async_cg_16(sBuf + 1 * kSlotStride + ld_r * kLd + ld_c,
+                     p.b1 + (size_t)(ld_ok ? gr_ld : 0) * kD + col0 + ld_c, ld_ok);
+      cp_async_commit();
+      cp_async_cg_16(sBuf + 2 * kSlotStride + ld_r * kLd + ld_c,
+                     p.gain + ((size_t)0 * kD + col0 + ld_r) * kRank + ld_c, true);
+      cp_async_cg_16(sBuf + 3 * kSlotStride + ld_r * kLd + ld_c,
+                     p.forget + ((size_t)0 * kD + col0 + ld_r) * kRank + ld_c, true);
+      cp_async_commit();
+      cp_async_wait<1>();
+      __syncthreads();
+    }
 
     float msg[3][2][4];
     {
-      const __nv_bfloat16* sb0 = sBuf + 0 * kSlotStride;
-      const __nv_bfloat16* sb1 = sBuf + 1 * kSlotStride;
+      const int b_slot = b_overlapped ? 4 : 0;
+      const __nv_bfloat16* sb0 = sBuf + b_slot * kSlotStride;
+      const __nv_bfloat16* sb1 = sBuf + (b_slot + 1) * kSlotStride;
       float2 a0_01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(sb0 + lr_a * kLd + w_col));
       float2 a0_23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(sb0 + lr_a * kLd + w_col + 8));
       float2 b0_01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(sb0 + lr_b * kLd + w_col));
@@ -584,8 +633,8 @@ __global__ void __launch_bounds__(512, 1) k_mix3_bm64_chunk(const Mix3ChunkParam
       float2 b1_23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(sb1 + lr_b * kLd + w_col + 8));
 #pragma unroll
       for (int m = 0; m < 3; ++m) {
-        const float bp0a = sBP[lr_a * 8 + 0 * 4 + m], bp1a = sBP[lr_a * 8 + 1 * 4 + m], bia = sBI[lr_a * 4 + m];
-        const float bp0b = sBP[lr_b * 8 + 0 * 4 + m], bp1b = sBP[lr_b * 8 + 1 * 4 + m], bib = sBI[lr_b * 4 + m];
+        const float bp0a = sBP[lr_a * kBpStride + 0 * 4 + m], bp1a = sBP[lr_a * kBpStride + 1 * 4 + m], bia = sBI[lr_a * 4 + m];
+        const float bp0b = sBP[lr_b * kBpStride + 0 * 4 + m], bp1b = sBP[lr_b * kBpStride + 1 * 4 + m], bib = sBI[lr_b * 4 + m];
         msg[m][0][0] = __fmul_rn(fmaf(bp1a, a1_01.x, fmaf(bp0a, a0_01.x, 0.f)), bia);
         msg[m][0][1] = __fmul_rn(fmaf(bp1a, a1_01.y, fmaf(bp0a, a0_01.y, 0.f)), bia);
         msg[m][0][2] = __fmul_rn(fmaf(bp1a, a1_23.x, fmaf(bp0a, a0_23.x, 0.f)), bia);
@@ -596,27 +645,26 @@ __global__ void __launch_bounds__(512, 1) k_mix3_bm64_chunk(const Mix3ChunkParam
         msg[m][1][3] = __fmul_rn(fmaf(bp1b, b1_23.y, fmaf(bp0b, b0_23.y, 0.f)), bib);
       }
     }
+    cp_async_wait<0>();
     __syncthreads();
 
-    // C. Double-buffered Gain/Forget MMA + exact tanhf + coalesced float4 store via sOut[64][72] (18,432 B in slots 4-5).
+    // C. Double-buffered Gain/Forget MMA (using ldmatrix.x4 -> 4x fewer MIO loads) + exact tanhf + float4 store via sOut.
     float* sOut = reinterpret_cast<float*>(sBuf + 4 * kSlotStride);
+    const int ldm_a_off = (m_off + (lane & 15)) * kLd + (lane >> 4) * 8;
+    const int ldm_b_off = (w_col_base + ((lane >> 4) * 8) + (lane & 7)) * kLd + ((lane >> 3) & 1) * 8;
 
     auto mma_slot = [&](int slot, int m, float out_v[2][4]) {
-      const __nv_bfloat16* sWm = sBuf + slot * kSlotStride;
-      const __nv_bfloat16* sHm = sH + m * kBM * kLd;
+      const __nv_bfloat16* sWm = sBuf + slot * kSlotStride + ldm_b_off;
+      const __nv_bfloat16* sHm = sH + m * kBM * kLd + ldm_a_off;
       float c00 = 0.f, c01 = 0.f, c02 = 0.f, c03 = 0.f;
       float c10 = 0.f, c11 = 0.f, c12 = 0.f, c13 = 0.f;
 #pragma unroll
       for (int ks = 0; ks < 64; ks += 16) {
-        uint32_t a0 = *reinterpret_cast<const uint32_t*>(sHm + lr_a * kLd + ks + t_lane * 2);
-        uint32_t a1 = *reinterpret_cast<const uint32_t*>(sHm + lr_b * kLd + ks + t_lane * 2);
-        uint32_t a2 = *reinterpret_cast<const uint32_t*>(sHm + lr_a * kLd + ks + 8 + t_lane * 2);
-        uint32_t a3 = *reinterpret_cast<const uint32_t*>(sHm + lr_b * kLd + ks + 8 + t_lane * 2);
-        uint32_t b00 = *reinterpret_cast<const uint32_t*>(sWm + (w_col_base + 0 + g_lane) * kLd + ks + t_lane * 2);
-        uint32_t b01 = *reinterpret_cast<const uint32_t*>(sWm + (w_col_base + 0 + g_lane) * kLd + ks + 8 + t_lane * 2);
+        uint32_t a0, a1, a2, a3;
+        uint32_t b00, b01, b10, b11;
+        ldmatrix_x4(a0, a1, a2, a3, sHm + ks);
+        ldmatrix_x4(b00, b01, b10, b11, sWm + ks);
         mma_m16n8k16_bf16(c00, c01, c02, c03, a0, a1, a2, a3, b00, b01, c00, c01, c02, c03);
-        uint32_t b10 = *reinterpret_cast<const uint32_t*>(sWm + (w_col_base + 8 + g_lane) * kLd + ks + t_lane * 2);
-        uint32_t b11 = *reinterpret_cast<const uint32_t*>(sWm + (w_col_base + 8 + g_lane) * kLd + ks + 8 + t_lane * 2);
         mma_m16n8k16_bf16(c10, c11, c12, c13, a0, a1, a2, a3, b10, b11, c10, c11, c12, c13);
       }
       out_v[0][0] = c00; out_v[0][1] = c01; out_v[0][2] = c10; out_v[0][3] = c11;
@@ -656,6 +704,8 @@ __global__ void __launch_bounds__(512, 1) k_mix3_bm64_chunk(const Mix3ChunkParam
       __syncthreads();
 
       float* out_m = p.tmp_fp32 + (size_t)m * p.chunk_rows * kD;
+      const int st_r0 = tid >> 4;
+      const int st_c = (tid & 15) * 4;
       if (row0 + st_r0 < c_end) {
         *reinterpret_cast<float4*>(out_m + (size_t)(lr0 + st_r0) * kD + col0 + st_c) =
             *reinterpret_cast<const float4*>(sOut + st_r0 * 72 + st_c);
@@ -830,7 +880,7 @@ torch::Tensor mix3_norm_prefill_cuda(
   auto y = torch::empty({3, tokens, kD}, wn.options());
   if (tokens == 0) return y;
 
-  constexpr size_t smem = 3 * 64 * 72 * 2 + 64 * (32 + 4 + 8 + 4) * 4 + 6 * 64 * 72 * 2;
+  constexpr size_t smem = 3 * 64 * 72 * 2 + 64 * (36 + 4 + 12 + 4) * 4 + 6 * 64 * 72 * 2;
   static bool attr_set[16] = {false};
   const int dev_idx = sources[0].device().index();
   if (dev_idx >= 0 && dev_idx < 16 && !attr_set[dev_idx]) {

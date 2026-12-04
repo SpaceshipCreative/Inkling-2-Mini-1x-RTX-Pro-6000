@@ -56,7 +56,11 @@ SUBSYSTEM_RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "moe_glue (route/quant)",
         re.compile(
-            r"scodes_group_gemm_args|nvfp4_quantize_routed|nvfp4_swiglu_quantize_routed|"
+            r"scodes_group_gemm_args|inkling_scodes::|k_scodes_decode_swizzled|k_route_meta_scodes|"
+            r"route_metadata_kernel|_zero_tails|_compute_src2dst_kernel|_compute_expert_offsets_kernel|"
+            r"_compute_block_metadata_kernel|_memset_block_metadata_kernel|_compute_num_tokens_per_expert|"
+            r"nvfp4_quantize_routed|nvfp4_swiglu_quantize_routed|inkling2_routed_quant_sm120|"
+            r"_routed_partial_bf16|quantize_with_block_size|act_and_mul_kernel|"
             r"_route_metadata|_route_topk|_gather_routed|_remap_mask_kernel|silu_and_mul|"
             r"permute_tokens|unpermute",
             re.I,
@@ -77,7 +81,7 @@ SUBSYSTEM_RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "pico12/wide (BF16x)",
         re.compile(
-            r"k_gemv16|k_wide\b|k_bf16x_|k_tile_bf16|k_decode\b|k_validate_certwide",
+            r"wide::|k_gemv16|k_wide\b|k_bf16x_|k_tile_bf16|k_decode\b|k_decode_bf16x|k_validate_certwide",
             re.I,
         ),
     ),
@@ -91,11 +95,16 @@ SUBSYSTEM_RULES: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "dflash (drafter/w8)",
-        re.compile(r"k_w8gemv|dflash|hotvocab|_mass_kernel|_race_kernel", re.I),
+        re.compile(
+            r"k_w8gemv|k_w8_narrow_sm120|k_w8_smem_sm120|k_w8_reduce_fp32_to_bf16|"
+            r"dflash|hotvocab|_mass_kernel|_race_kernel",
+            re.I,
+        ),
     ),
     (
         "pfuse/phoist/ctrl",
         re.compile(
+            r"pfuse_decode_sm120::|pfuse_prefill_sm120::|_bank_down_kernel|"
             r"_mix1_hoist_kernel|_stats_dest_kernel|_down_visit_kernel|_bank_stats_kernel|"
             r"_controller_mix|_controller_down|_controller_norm|_loop_mix|_loop_stats|"
             r"_resnorm_kernel|_sconv_residual|_qkvr_split_gemv|inkling2_attn_res|"
@@ -106,7 +115,8 @@ SUBSYSTEM_RULES: list[tuple[str, re.Pattern[str]]] = [
     (
         "attn_glue (sconv/gate/kv)",
         re.compile(
-            r"_attention_prologue|prologue|inkling2_sconv|sconv_kernel|short_conv|causal_conv|"
+            r"_attention_prologue|prologue|qr_clip_sm120::|_sconv_post_kernel|update_sconv_cache_kernel|"
+            r"k_paired_dyn_proj_sm120|inkling2_sconv|sconv_kernel|short_conv|causal_conv|"
             r"_combine_gate_sink_kernel|store_kvcache_kernel|inkling2_qk_l2_clip",
             re.I,
         ),
@@ -123,6 +133,7 @@ SUBSYSTEM_RULES: list[tuple[str, re.Pattern[str]]] = [
         "elementwise/reduce/copy",
         re.compile(
             r"at::native|vectorized_elementwise|unrolled_elementwise|reduce_kernel|"
+            r"DeviceRadixSort|RadixTopKKernel|"
             r"CatArray|indexSelect|indexPut|scatter|gather|softmax|arange|fill_kernel|"
             r"copy_kernel|direct_copy|transpose|triton_",
             re.I,
